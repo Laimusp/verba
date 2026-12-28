@@ -6,7 +6,7 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::core::w;
 use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE};
@@ -16,10 +16,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Console::{AttachConsole, GetStdHandle, WriteConsoleW, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE};
 
 use crate::config::{self, Paths, ProxyConfig, ProxyKind};
-use crate::local::ffi::{wav_to_pcm16k_f32, RunError, TranscribeLib};
-use crate::local::install::install_all;
-use crate::local::service::{pick_device, GpuInfo};
-use crate::local::spec::{verify_model, verify_runtime, InstallSources};
+use crate::local::{client::{Client,install_giga},wav::wav_to_pcm16k_f32,InstallSources};
+use serde_json::json;
 use crate::net::app_server::{find_codex, AppServer, Timeouts};
 use crate::net::codex::{self, Codex, CodexSetup, Login, Renewer};
 use crate::net::words::Service;
@@ -39,10 +37,14 @@ Verba — диктовка: держишь хоткей → говоришь →
   verba proxy clear        убрать прокси
   verba codex check [ФАЙЛ.wav]  проверить движок «ChatGPT по входу Codex»: вход, путь, ответ;
                            с файлом — прогреть соединение, распознать запись и показать задержку
-  verba local status       показать состояние установки GigaAM-Dev и видеокарты Vulkan
+  verba local status       состояние общей модели и видеокарты Vulkan
   verba local devices      вывести найденные видеокарты Vulkan
-  verba local install      скачать и проверить движок transcribe.cpp 0.6.0 Vulkan и GigaAM-Dev Q8_0
-  verba local check [ФАЙЛ.wav]  проверить целостность, загрузить GigaAM-Dev на Vulkan и прогнать тест
+  verba local install      установить GigaAM-Dev Q8_0
+  verba local check [ФАЙЛ.wav]  проверить выбранную модель на Vulkan
+  verba local models       показать общий каталог голосовых моделей
+  verba local import ФАЙЛ.gguf  проверить и добавить свою речевую модель
+  verba local select SHA256 [ЯЗЫК]  проверить и выбрать модель для Вербы
+  verba local hold СЕКУНДЫ  удерживать модель для проверки совместной работы
 
 Ключ и пароль прокси хранятся в Windows Credential Manager, остальное — %APPDATA%\\Verba\\config.json.";
 
@@ -227,85 +229,7 @@ fn codex_check(out: &Out, cfg: &config::Config, file: Option<&str>) -> i32 {
     })
 }
 
-fn local_status(out: &Out, paths: &Paths, cfg: &config::Config) -> i32 {
-    let sources = InstallSources::default();
-    let rt_ok = verify_runtime(&paths.local_runtime_dir(), Some(&sources.runtime_sha256), false);
-    let model_ok = verify_model(&paths.local_model_file(), &sources.model_sha256, false);
-    out.line(&format!("режим: {}", cfg.recognition_mode.label()));
-    out.line(&format!(
-        "движок transcribe.cpp {}: {}",
-        crate::local::RUNTIME_VERSION,
-        match &rt_ok {
-            Ok(()) => format!("установлен ({})", paths.local_runtime_dir().display()),
-            Err(e) => e.clone(),
-        }
-    ));
-    out.line(&format!(
-        "модель {}: {}",
-        crate::local::MODEL_NAME,
-        match &model_ok {
-            Ok(()) => format!("установлена ({})", paths.local_model_file().display()),
-            Err(e) => e.clone(),
-        }
-    ));
-    out.line(&format!(
-        "память: держать={}, выгрузка по простою={} мин, карта={}",
-        cfg.local.keep_loaded,
-        cfg.local.idle_unload_minutes,
-        cfg.local.device.as_deref().unwrap_or("авто")
-    ));
-    if rt_ok.is_ok() {
-        match TranscribeLib::load(&paths.local_runtime_dir()) {
-            Ok(lib) => {
-                let devs = lib.vulkan_devices();
-                if devs.is_empty() {
-                    out.line("видеокарты Vulkan: не найдены (CPU отключён)");
-                } else {
-                    for d in &devs {
-                        let g = GpuInfo::from_vk(d);
-                        out.line(&format!("  Vulkan: {} [id={}]", g.display_label(), g.id));
-                    }
-                }
-            }
-            Err(e) => out.line(&format!("движок не загрузился: {e}")),
-        }
-    }
-    if rt_ok.is_ok() && model_ok.is_ok() { 0 } else { 1 }
-}
-
-fn local_devices(out: &Out, paths: &Paths) -> i32 {
-    let sources = InstallSources::default();
-    if let Err(e) = verify_runtime(&paths.local_runtime_dir(), Some(&sources.runtime_sha256), false) {
-        out.line(&e);
-        return 1;
-    }
-    let lib = match TranscribeLib::load(&paths.local_runtime_dir()) {
-        Ok(l) => l,
-        Err(e) => {
-            out.line(&e);
-            return 1;
-        }
-    };
-    let devs = lib.vulkan_devices();
-    if devs.is_empty() {
-        out.line("видеокарта с поддержкой Vulkan не найдена (локальное распознавание на CPU отключено)");
-        return 1;
-    }
-    for d in devs {
-        let g = GpuInfo::from_vk(&d);
-        out.line(&format!(
-            "{} | {} | {} | id={}",
-            g.name,
-            g.display_label(),
-            if g.discrete { "дискретная" } else { "встроенная" },
-            g.id
-        ));
-    }
-    0
-}
-
 fn local_install(out: &Out, paths: &Paths, cfg: &config::Config) -> i32 {
-    let Some(rt) = runtime() else { return 1 };
     let sources = InstallSources::default();
     let proxy = cfg.proxy.as_ref().map(|p| crate::local::InstallProxy {
         kind: p.kind,
@@ -318,7 +242,7 @@ fn local_install(out: &Out, paths: &Paths, cfg: &config::Config) -> i32 {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut last_pct: u8 = 255;
     let mut last_stage = None;
-    let res = rt.block_on(install_all(paths, &sources, proxy.as_ref(), cancel, |p| {
+    let res = install_giga(paths, sources, proxy.as_ref(), cancel, |p| {
         if last_stage != Some(p.stage) || p.percent == 100 || last_pct == 255 || p.percent >= last_pct.saturating_add(10) {
             last_stage = Some(p.stage);
             last_pct = p.percent;
@@ -331,7 +255,7 @@ fn local_install(out: &Out, paths: &Paths, cfg: &config::Config) -> i32 {
                 p.total / (1024 * 1024)
             ));
         }
-    }));
+    });
     match res {
         Ok(_) => {
             out.line("GigaAM-Dev Q8_0 и transcribe.cpp 0.6.0 Vulkan установлены и проверены (SHA-256 совпал)");
@@ -344,82 +268,64 @@ fn local_install(out: &Out, paths: &Paths, cfg: &config::Config) -> i32 {
     }
 }
 
-fn local_check(out: &Out, paths: &Paths, cfg: &config::Config, file: Option<&str>) -> i32 {
-    let sources = InstallSources::default();
-    if let Err(e) = verify_runtime(&paths.local_runtime_dir(), Some(&sources.runtime_sha256), true) {
-        out.line(&e);
-        return 1;
-    }
-    if let Err(e) = verify_model(&paths.local_model_file(), &sources.model_sha256, true) {
-        out.line(&e);
-        return 1;
-    }
-    let pcm = match file {
-        Some(f) => match std::fs::read(f).map_err(|e| format!("файл {f} не прочитать: {e}")).and_then(|b| wav_to_pcm16k_f32(&b)) {
-            Ok(p) => p,
-            Err(e) => {
-                out.line(&e);
-                return 1;
+fn local_command(out: &Out, paths: &Paths, mut cfg: config::Config, args: &[&str]) -> Result<(), String> {
+    let mut c = Client::new(paths).map_err(|e| e.to_string())?;
+    c.model = cfg.local.model.clone().unwrap_or_else(|| qed_asr::GIGA.into());
+    c.language = cfg.local.language.clone();
+    let device = cfg.local.device.clone();
+    match args {
+        ["import", file] => {
+            let src = std::path::absolute(file).map_err(|_| "проверь путь к модели")?;
+            let v = c.call(json!({"op":"import","path":src,"device":device}))?;
+            out.line(&v["model"].to_string());
+        }
+        ["devices"] => out.line(&c.call(json!({"op":"devices"}))?["devices"].to_string()),
+        ["models"] => {
+            for m in c.models(paths)? {
+                out.line(&format!("{}  {}  {}", m.id, m.name, m.languages.join(", ")))
             }
-        },
-        None => vec![0.0f32; 8_000],
-    };
-    let lib = match TranscribeLib::load(&paths.local_runtime_dir()) {
-        Ok(l) => l,
-        Err(e) => {
-            out.line(&e);
-            return 1;
         }
-    };
-    let vk_devs = if lib.vulkan_available() { lib.vulkan_devices() } else { Vec::new() };
-    let infos: Vec<GpuInfo> = vk_devs.iter().map(GpuInfo::from_vk).collect();
-    let chosen = match pick_device(&infos, cfg.local.device.as_deref()) {
-        Ok(g) => g,
-        Err(e) => {
-            out.line(&e);
-            return 1;
+        ["status"] => {
+            let installed = c.models(paths)?.iter().any(|m| m.id == c.model);
+            out.line(&format!("{} · {}", c.model, if installed { "установлена" } else { "не установлена" }));
+            out.line(&c.call(json!({"op":"status","device":device}))?.to_string());
         }
-    };
-    let vk = vk_devs.iter().find(|d| d.id == chosen.id).unwrap();
-    let t_load = Instant::now();
-    let mut sess = match lib.load_session(&paths.local_model_file(), vk) {
-        Ok(s) => s,
-        Err(e) => {
-            out.line(&e);
-            return 1;
+        ["select", id, lang @ ..] if lang.len() <= 1 => {
+            let language = lang.first().map(|v| v.to_string());
+            c.call(json!({"op":"check","model":id,"device":device,"language":language}))?;
+            cfg.local.model = Some(id.to_string());
+            cfg.local.language = language;
+            config::save(&paths.config_file(), &cfg).map_err(|_| "не удалось сохранить выбор модели")?;
+            out.line("Модель проверена и выбрана");
         }
-    };
-    let load_ms = t_load.elapsed().as_millis() as u64;
-    let vram = sess.vram_used_mb.map(|m| format!(", ~{m} МиБ VRAM")).unwrap_or_default();
-    out.line(&format!("модель загружена: {} за {}{vram}", sess.device_name, sec(load_ms)));
-    let t_run = Instant::now();
-    let abort = AtomicBool::new(false);
-    match sess.transcribe(&pcm, &abort) {
-        Ok(r) => {
-            let run_ms = t_run.elapsed().as_millis() as u64;
-            out.line(&format!(
-                "прогон за {} (mel {:.0} мс, enc {:.0} мс, dec {:.0} мс)",
-                sec(run_ms),
-                r.timings.mel_ms,
-                r.timings.encode_ms,
-                r.timings.decode_ms
-            ));
-            if file.is_some() {
-                out.line(&format!("текст: {}", r.text));
+        ["hold", secs] => {
+            let seconds =
+                secs.parse::<u64>().ok().filter(|n| (1..=3600).contains(n)).ok_or("укажи от 1 до 3600 секунд")?;
+            c.models(paths)?;
+            c.call(json!({"op":"hold","device":device}))?;
+            out.line(&c.call(json!({"op":"status","device":device}))?.to_string());
+            std::thread::sleep(Duration::from_secs(seconds));
+            c.call(json!({"op":"release"}))?;
+        }
+        ["check", file @ ..] if file.len() <= 1 => {
+            c.models(paths)?;
+            let report = c.call(json!({"op":"check","device":device}))?;
+            out.line(&report.to_string());
+            if let Some(path) = file.first() {
+                if std::fs::metadata(path).is_ok_and(|m| m.len() > 128 << 20) {
+                    return Err("слишком большой WAV".into());
+                }
+                let bytes = std::fs::read(path).map_err(|_| "не удалось прочитать WAV")?;
+                let pcm = wav_to_pcm16k_f32(&bytes)?;
+                let wav = crate::audio::dsp::wav(&crate::audio::dsp::to_i16(&pcm), 16000);
+                let r = c.request(json!({"op":"transcribe","device":device}), &wav, &AtomicBool::new(false))?;
+                out.line(&format!("прогон за {} мс", r["runMs"]));
+                out.line(r["text"].as_str().unwrap_or_default());
             }
-            drop(sess);
-            out.line("модель выгружена");
-            0
         }
-        Err(RunError::Aborted) => {
-            out.line("проверка отменена");
-            1
-        }
-        Err(RunError::Failed(e) | RunError::BackendFailed(e)) => {
-            out.line(&e);
-            1
-        }
+        _ => return Err(HELP.into()),
     }
+    Ok(())
 }
 
 fn load_config(out: &Out, paths: &Paths) -> Option<config::Config> {
@@ -579,22 +485,19 @@ pub fn run(args: &[String]) -> i32 {
             let Some(cfg) = load_config(&out, &paths) else { return 2 };
             codex_check(&out, &cfg, Some(file))
         }
-        ["local", "status"] => {
-            let Some(cfg) = load_config(&out, &paths) else { return 2 };
-            local_status(&out, &paths, &cfg)
-        }
-        ["local", "devices"] => local_devices(&out, &paths),
         ["local", "install"] => {
             let Some(cfg) = load_config(&out, &paths) else { return 2 };
             local_install(&out, &paths, &cfg)
         }
-        ["local", "check"] => {
+        ["local", rest @ ..] => {
             let Some(cfg) = load_config(&out, &paths) else { return 2 };
-            local_check(&out, &paths, &cfg, None)
-        }
-        ["local", "check", file] => {
-            let Some(cfg) = load_config(&out, &paths) else { return 2 };
-            local_check(&out, &paths, &cfg, Some(file))
+            match local_command(&out, &paths, cfg, rest) {
+                Ok(()) => 0,
+                Err(e) => {
+                    out.line(&e);
+                    1
+                }
+            }
         }
         ["proxy", "clear"] => {
             let Some(mut cfg) = load_config(&out, &paths) else { return 2 };

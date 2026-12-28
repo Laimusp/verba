@@ -325,6 +325,11 @@ async fn download_verified(
                 ));
             }
         };
+        if expected_bytes>0 && downloaded+chunk.len() as u64>expected_bytes {
+            drop(file);
+            let _=fs::remove_file(part_path);
+            return Err(InstallError::Checksum("файл больше указанного в каталоге → загрузка отклонена".into()));
+        }
         if let Err(e) = file.write_all(&chunk) {
             drop(file);
             let _ = fs::remove_file(part_path);
@@ -512,6 +517,36 @@ pub fn extract_runtime_archive(
         let _ = fs::remove_dir_all(&backup);
     }
     Ok(())
+}
+
+/// Download only the pinned weights. The service supplies its own private runtime.
+pub(super) async fn download_giga(
+    paths: &Paths,
+    sources: &InstallSources,
+    proxy: Option<&InstallProxy>,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(InstallProgress),
+) -> Result<PathBuf, InstallError> {
+    let _lock = InstallLock::acquire(&paths.local_dir())?;
+    let part = paths.local_tmp_dir().join(format!("giga-{}.gguf", unique_tag()));
+    let proxy = resolve_proxy_url(proxy, cancel).await?;
+    let client = build_client(proxy.as_deref())?;
+    download_verified(
+        &client,
+        DownloadTarget {
+            url: &sources.model_url,
+            expected_sha256: &sources.model_sha256,
+            expected_bytes: sources.model_bytes,
+            part_path: &part,
+            stage: InstallStage::Model,
+            step: 1,
+            steps: 1,
+        },
+        cancel,
+        &mut progress,
+    )
+    .await?;
+    Ok(part)
 }
 
 /// Устанавливает недостающие или повреждённые компоненты (движок Vulkan + модель GigaAM-Dev Q8_0).

@@ -96,6 +96,10 @@ impl RecognitionMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalConfig {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub language: Option<String>,
     /// стабильный id видеокарты Vulkan (device_uuid или device_id); None — лучшая доступная карта Vulkan
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
@@ -107,7 +111,7 @@ pub struct LocalConfig {
 
 impl Default for LocalConfig {
     fn default() -> Self {
-        Self { device: None, keep_loaded: true, idle_unload_minutes: 0 }
+        Self { model: None, language: None, device: None, keep_loaded: true, idle_unload_minutes: 0 }
     }
 }
 

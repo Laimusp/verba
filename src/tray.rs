@@ -313,9 +313,9 @@ fn engine_words(s: &UiState) -> String {
     match s.recognition_mode {
         RecognitionMode::Local => {
             if s.local_device.is_empty() {
-                "На компьютере · GigaAM-Dev".into()
+                "На компьютере".into()
             } else {
-                format!("На компьютере · GigaAM-Dev ({})", s.local_device)
+                format!("На компьютере ({})", s.local_device)
             }
         }
         RecognitionMode::Online => {
@@ -325,7 +325,7 @@ fn engine_words(s: &UiState) -> String {
                 format!("Онлайн · {} · {}", s.engine, short_model(&s.model))
             }
         }
-        RecognitionMode::Hybrid => format!("Гибрид · GigaAM-Dev и {}", online_short(s)),
+        RecognitionMode::Hybrid => format!("Гибрид · локально и {}", online_short(s)),
     }
 }
 
@@ -336,9 +336,9 @@ fn header_engine(s: &UiState) -> String {
         }
     }
     match s.recognition_mode {
-        RecognitionMode::Local => "На компьютере · GigaAM-Dev".into(),
+        RecognitionMode::Local => "На компьютере".into(),
         RecognitionMode::Online => format!("Онлайн · {}", online_short(s)),
-        RecognitionMode::Hybrid => format!("Гибрид · GigaAM-Dev и {}", online_short(s)),
+        RecognitionMode::Hybrid => format!("Гибрид · локально и {}", online_short(s)),
     }
 }
 
@@ -445,12 +445,12 @@ impl Ctx {
                     let online_flags = if !busy { MF_STRING } else { MF_STRING | MF_GRAYED };
                     match origin {
                         AudioOrigin::Local | AudioOrigin::Unknown => {
-                            add(pend, local_flags, 30, "На компьютере (GigaAM-Dev)");
+                            add(pend, local_flags, 30, "На компьютере");
                             add(pend, online_flags, 31, &format!("Через {online_name}"));
                         }
                         AudioOrigin::Online => {
                             add(pend, online_flags, 31, &format!("Через {online_name}"));
-                            add(pend, local_flags, 30, "На компьютере (GigaAM-Dev)");
+                            add(pend, local_flags, 30, "На компьютере");
                         }
                     }
                     add(pend, MF_STRING, 32, "Убрать запись");
@@ -478,11 +478,11 @@ impl Ctx {
             }
             if s.recognition_mode.uses_local() && s.local_installed {
                 if s.local_loaded {
-                    add(menu, MF_STRING, 51, "Выгрузить GigaAM-Dev");
+                    add(menu, MF_STRING, 51, "Выгрузить модель");
                 } else if s.local_loading {
-                    add(menu, MF_STRING | MF_GRAYED, 52, "GigaAM-Dev загружается…");
+                    add(menu, MF_STRING | MF_GRAYED, 52, "Модель загружается…");
                 } else if s.local_can_load {
-                    add(menu, MF_STRING, 50, "Загрузить GigaAM-Dev");
+                    add(menu, MF_STRING, 50, "Загрузить модель");
                 }
             }
             if let Ok(hist) = CreatePopupMenu() {

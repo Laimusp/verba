@@ -17,14 +17,11 @@ use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::LibraryLoader::{
-    AddDllDirectory, GetProcAddress, LoadLibraryExW, RemoveDllDirectory, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    AddDllDirectory, GetProcAddress, LoadLibraryExW, RemoveDllDirectory,
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
 
-use super::spec::{verify_contract, RUNTIME_VERSION};
-use crate::audio::dsp;
-use crate::audio::recorder::parse_wav;
-
+const RUNTIME_VERSION: &str = "0.6.0";
 // === Константы ABI transcribe.cpp 0.6.0 (include/transcribe.h) ===
 
 pub const TRANSCRIBE_OK: c_int = 0;
@@ -46,14 +43,10 @@ pub const TRANSCRIBE_ABI_TIMINGS: c_int = 5;
 pub const TRANSCRIBE_ABI_DEVICE_INFO: c_int = 13;
 pub const TRANSCRIBE_ABI_BACKEND_INIT_PARAMS: c_int = 15;
 
-pub const TRANSCRIBE_LOG_LEVEL_WARN: c_int = 2;
-pub const TRANSCRIBE_LOG_LEVEL_ERROR: c_int = 3;
-
 pub const TRANSCRIBE_BACKEND_VULKAN: c_int = 3;
 pub const TRANSCRIBE_BACKEND_MASK_CPU: u32 = 1;
 pub const TRANSCRIBE_BACKEND_MASK_VULKAN: u32 = 4;
 
-pub const TRANSCRIBE_DEVICE_TYPE_CPU: c_int = 0;
 pub const TRANSCRIBE_DEVICE_TYPE_GPU: c_int = 1;
 pub const TRANSCRIBE_DEVICE_TYPE_IGPU: c_int = 2;
 
@@ -186,7 +179,28 @@ pub struct TranscribeTimings {
 type LogCallback = extern "C" fn(c_int, *const c_char, *mut c_void);
 type AbortCallback = extern "C" fn(*mut c_void) -> bool;
 
+#[repr(C)]
+#[derive(Default)]
+struct Caps {
+    size: u64,
+    rate: i32,
+    count: i32,
+    languages: *const *const c_char,
+    timestamps: i32,
+    detect: bool,
+    translate: bool,
+    streaming: bool,
+    spec: bool,
+    max_ms: i64,
+    targets: i32,
+    target_languages: *const *const c_char,
+}
+
 struct Symbols {
+    roles: unsafe extern "C" fn(*mut c_void) -> u32,
+    caps_init: unsafe extern "C" fn(*mut Caps),
+    capabilities: unsafe extern "C" fn(*mut c_void, *mut Caps) -> c_int,
+    truncated: unsafe extern "C" fn(*mut c_void) -> bool,
     version: unsafe extern "C" fn() -> *const c_char,
     status_string: unsafe extern "C" fn(c_int) -> *const c_char,
     abi_struct_size: unsafe extern "C" fn(c_int) -> usize,
@@ -200,16 +214,29 @@ struct Symbols {
     device_get_info: unsafe extern "C" fn(*mut c_void, *mut TranscribeDeviceInfo) -> c_int,
     backend_available: unsafe extern "C" fn(c_int) -> bool,
     model_load_params_init: unsafe extern "C" fn(*mut TranscribeModelLoadParams),
-    model_load_file: unsafe extern "C" fn(*const c_char, *const TranscribeModelLoadParams, *mut *mut c_void) -> c_int,
+    model_load_file: unsafe extern "C" fn(
+        *const c_char,
+        *const TranscribeModelLoadParams,
+        *mut *mut c_void,
+    ) -> c_int,
     model_free: unsafe extern "C" fn(*mut c_void),
     model_backend: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     model_device: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     session_params_init: unsafe extern "C" fn(*mut TranscribeSessionParams),
-    session_init: unsafe extern "C" fn(*mut c_void, *const TranscribeSessionParams, *mut *mut c_void) -> c_int,
+    session_init: unsafe extern "C" fn(
+        *mut c_void,
+        *const TranscribeSessionParams,
+        *mut *mut c_void,
+    ) -> c_int,
     session_free: unsafe extern "C" fn(*mut c_void),
     set_abort_callback: unsafe extern "C" fn(*mut c_void, Option<AbortCallback>, *mut c_void),
     run_params_init: unsafe extern "C" fn(*mut TranscribeRunParams),
-    run: unsafe extern "C" fn(*mut c_void, *const c_float, c_int, *const TranscribeRunParams) -> c_int,
+    run: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_float,
+        c_int,
+        *const TranscribeRunParams,
+    ) -> c_int,
     full_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     timings_init: unsafe extern "C" fn(*mut TranscribeTimings),
     get_timings: unsafe extern "C" fn(*mut c_void, *mut TranscribeTimings) -> c_int,
@@ -219,7 +246,7 @@ struct Symbols {
 /// драйвер Vulkan и реестр бэкендов ggml инициализируются однократно (`transcribe.h`).
 pub struct TranscribeLib {
     _module: HMODULE,
-    runtime_dir: PathBuf,
+
     sym: Symbols,
 }
 
@@ -229,28 +256,7 @@ unsafe impl Sync for TranscribeLib {}
 
 static LOADED_LIB: Mutex<Option<Arc<TranscribeLib>>> = Mutex::new(None);
 
-extern "C" fn native_log(level: c_int, msg: *const c_char, _ud: *mut c_void) {
-    if msg.is_null() {
-        return;
-    }
-    let raw = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
-    let clean: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(240)
-        .collect();
-    if clean.is_empty() {
-        return;
-    }
-    if level == TRANSCRIBE_LOG_LEVEL_ERROR {
-        crate::error!("transcribe.cpp: {clean}");
-    } else if level == TRANSCRIBE_LOG_LEVEL_WARN {
-        crate::warn!("transcribe.cpp: {clean}");
-    }
-}
-
+extern "C" fn native_log(_: c_int, _: *const c_char, _: *mut c_void) {}
 extern "C" fn abort_trampoline(ud: *mut c_void) -> bool {
     if ud.is_null() {
         return false;
@@ -310,7 +316,6 @@ pub struct VulkanDevice {
     pub description: String,
     pub discrete: bool,
     pub memory_total: u64,
-    pub memory_free: u64,
     pub(crate) handle: *mut c_void,
 }
 
@@ -320,9 +325,15 @@ unsafe impl Sync for VulkanDevice {}
 /// Признак программной (CPU) реализации Vulkan, которую могли форсировать через `GGML_VK_VISIBLE_DEVICES`.
 fn is_software_vulkan(name: &str, description: &str) -> bool {
     let lower = format!("{name} {description}").to_ascii_lowercase();
-    ["llvmpipe", "lavapipe", "swiftshader", "microsoft basic render", "software rasterizer"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "llvmpipe",
+        "lavapipe",
+        "swiftshader",
+        "microsoft basic render",
+        "software rasterizer",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// RAII-страховка при ошибке загрузки DLL: освобождает `HMODULE` и снимает каталог поиска.
@@ -353,23 +364,20 @@ impl Drop for LoadGuard {
 }
 
 impl TranscribeLib {
-    /// Загружена ли уже библиотека в текущий процесс.
-    pub fn is_loaded() -> bool {
-        LOADED_LIB.lock().unwrap_or_else(|p| p.into_inner()).is_some()
-    }
-
     /// Загрузить (или вернуть уже загруженную) библиотеку `transcribe.dll` из `runtime_dir`.
     pub fn load(runtime_dir: &Path) -> Result<Arc<TranscribeLib>, String> {
         let mut guard = LOADED_LIB.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(lib) = guard.as_ref() {
             return Ok(lib.clone());
         }
-        verify_contract(runtime_dir)?;
+
         let dll = runtime_dir.join("transcribe.dll");
         if !dll.is_file() {
             return Err("в папке движка нет transcribe.dll → нажми «Скачать» в настройках".into());
         }
-        let abs_dir = runtime_dir.canonicalize().unwrap_or_else(|_| runtime_dir.to_path_buf());
+        let abs_dir = runtime_dir
+            .canonicalize()
+            .unwrap_or_else(|_| runtime_dir.to_path_buf());
         let dir_str = abs_dir.to_string_lossy();
         let clean_dir = PathBuf::from(dir_str.strip_prefix(r"\\?\").unwrap_or(&dir_str));
         let clean_dll = clean_dir.join("transcribe.dll");
@@ -397,16 +405,26 @@ impl TranscribeLib {
                 format!("не удалось загрузить transcribe.dll ({e}) → проверь установку или скачай движок заново")
             }
         })?;
-        let load_guard = LoadGuard { module: Some(module), cookie };
+        let load_guard = LoadGuard {
+            module: Some(module),
+            cookie,
+        };
 
         let sym = unsafe {
             Symbols {
+                roles: load_sym(module, b"transcribe_model_roles\0")?,
+                caps_init: load_sym(module, b"transcribe_capabilities_init\0")?,
+                capabilities: load_sym(module, b"transcribe_model_get_capabilities\0")?,
+                truncated: load_sym(module, b"transcribe_was_truncated\0")?,
                 version: load_sym(module, b"transcribe_version\0")?,
                 status_string: load_sym(module, b"transcribe_status_string\0")?,
                 abi_struct_size: load_sym(module, b"transcribe_abi_struct_size\0")?,
                 abi_struct_align: load_sym(module, b"transcribe_abi_struct_align\0")?,
                 log_set: load_sym(module, b"transcribe_log_set\0")?,
-                backend_init_params_init: load_sym(module, b"transcribe_backend_init_params_init\0")?,
+                backend_init_params_init: load_sym(
+                    module,
+                    b"transcribe_backend_init_params_init\0",
+                )?,
                 init_backends_ex: load_sym(module, b"transcribe_init_backends_ex\0")?,
                 device_count: load_sym(module, b"transcribe_device_count\0")?,
                 device_get: load_sym(module, b"transcribe_device_get\0")?,
@@ -436,12 +454,48 @@ impl TranscribeLib {
             return Err(format!("версия transcribe.dll ({ver}) не совпала с ожидаемой {RUNTIME_VERSION} → скачай движок заново"));
         }
         let checks = [
-            ("backend_init_params", TRANSCRIBE_ABI_BACKEND_INIT_PARAMS, std::mem::size_of::<TranscribeBackendInitParams>(), std::mem::align_of::<TranscribeBackendInitParams>()),
-            ("device_info", TRANSCRIBE_ABI_DEVICE_INFO, std::mem::size_of::<TranscribeDeviceInfo>(), std::mem::align_of::<TranscribeDeviceInfo>()),
-            ("model_load_params", TRANSCRIBE_ABI_MODEL_LOAD_PARAMS, std::mem::size_of::<TranscribeModelLoadParams>(), std::mem::align_of::<TranscribeModelLoadParams>()),
-            ("session_params", TRANSCRIBE_ABI_SESSION_PARAMS, std::mem::size_of::<TranscribeSessionParams>(), std::mem::align_of::<TranscribeSessionParams>()),
-            ("run_params", TRANSCRIBE_ABI_RUN_PARAMS, std::mem::size_of::<TranscribeRunParams>(), std::mem::align_of::<TranscribeRunParams>()),
-            ("timings", TRANSCRIBE_ABI_TIMINGS, std::mem::size_of::<TranscribeTimings>(), std::mem::align_of::<TranscribeTimings>()),
+            (
+                "capabilities",
+                4,
+                std::mem::size_of::<Caps>(),
+                std::mem::align_of::<Caps>(),
+            ),
+            (
+                "backend_init_params",
+                TRANSCRIBE_ABI_BACKEND_INIT_PARAMS,
+                std::mem::size_of::<TranscribeBackendInitParams>(),
+                std::mem::align_of::<TranscribeBackendInitParams>(),
+            ),
+            (
+                "device_info",
+                TRANSCRIBE_ABI_DEVICE_INFO,
+                std::mem::size_of::<TranscribeDeviceInfo>(),
+                std::mem::align_of::<TranscribeDeviceInfo>(),
+            ),
+            (
+                "model_load_params",
+                TRANSCRIBE_ABI_MODEL_LOAD_PARAMS,
+                std::mem::size_of::<TranscribeModelLoadParams>(),
+                std::mem::align_of::<TranscribeModelLoadParams>(),
+            ),
+            (
+                "session_params",
+                TRANSCRIBE_ABI_SESSION_PARAMS,
+                std::mem::size_of::<TranscribeSessionParams>(),
+                std::mem::align_of::<TranscribeSessionParams>(),
+            ),
+            (
+                "run_params",
+                TRANSCRIBE_ABI_RUN_PARAMS,
+                std::mem::size_of::<TranscribeRunParams>(),
+                std::mem::align_of::<TranscribeRunParams>(),
+            ),
+            (
+                "timings",
+                TRANSCRIBE_ABI_TIMINGS,
+                std::mem::size_of::<TranscribeTimings>(),
+                std::mem::align_of::<TranscribeTimings>(),
+            ),
         ];
         for (name, id, sz, al) in checks {
             let nsz = unsafe { (sym.abi_struct_size)(id) };
@@ -464,13 +518,17 @@ impl TranscribeLib {
             let st = (sym.init_backends_ex)(&bp);
             if st != TRANSCRIBE_OK {
                 let s = cstr_to_string((sym.status_string)(st));
-                return Err(format!("движок Vulkan не инициализировался ({s}) → проверь драйвер видеокарты"));
+                return Err(format!(
+                    "движок Vulkan не инициализировался ({s}) → проверь драйвер видеокарты"
+                ));
             }
         }
 
         let module = load_guard.disarm();
-        let lib = Arc::new(TranscribeLib { _module: module, runtime_dir: clean_dir, sym });
-        crate::info!("transcribe.cpp {ver} загружен из {}", lib.runtime_dir.display());
+        let lib = Arc::new(TranscribeLib {
+            _module: module,
+            sym,
+        });
         *guard = Some(lib.clone());
         Ok(lib)
     }
@@ -503,7 +561,8 @@ impl TranscribeLib {
                 }
             }
             let kind = unsafe { cstr_to_string(info.kind) };
-            let is_hw_gpu = info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU || info.device_type == TRANSCRIBE_DEVICE_TYPE_IGPU;
+            let is_hw_gpu = info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU
+                || info.device_type == TRANSCRIBE_DEVICE_TYPE_IGPU;
             if !kind.eq_ignore_ascii_case("vulkan") || !is_hw_gpu {
                 continue;
             }
@@ -523,10 +582,14 @@ impl TranscribeLib {
             out.push(VulkanDevice {
                 id,
                 name,
-                description: if description.is_empty() { "Vulkan GPU".into() } else { description },
+                description: if description.is_empty() {
+                    "Vulkan GPU".into()
+                } else {
+                    description
+                },
                 discrete: info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU,
                 memory_total: info.memory_total,
-                memory_free: info.memory_free,
+
                 handle,
             });
         }
@@ -547,7 +610,9 @@ impl TranscribeLib {
         let mut info = TranscribeDeviceInfo::default();
         unsafe {
             (self.sym.device_info_init)(&mut info);
-            if (self.sym.device_get_info)(handle, &mut info) == TRANSCRIBE_OK && info.memory_total > 0 {
+            if (self.sym.device_get_info)(handle, &mut info) == TRANSCRIBE_OK
+                && info.memory_total > 0
+            {
                 return Some(info.memory_free);
             }
         }
@@ -555,7 +620,11 @@ impl TranscribeLib {
     }
 
     /// Загружает модель и открывает сессию СТРОГО на выбранной видеокарте Vulkan (n_threads = 1).
-    pub fn load_session(self: &Arc<Self>, model_path: &Path, device: &VulkanDevice) -> Result<LoadedSession, String> {
+    pub fn load_session(
+        self: &Arc<Self>,
+        model_path: &Path,
+        device: &VulkanDevice,
+    ) -> Result<LoadedSession, String> {
         let free_before = self.device_free_memory(device.handle);
         let path_c = path_to_cstring(model_path)?;
         let mut lp = TranscribeModelLoadParams::default();
@@ -599,6 +668,31 @@ impl TranscribeLib {
             ));
         }
 
+        let mut caps = Caps::default();
+        let mut languages = Vec::new();
+        unsafe {
+            (self.sym.caps_init)(&mut caps);
+            if (self.sym.roles)(model) & 1 == 0
+                || (self.sym.capabilities)(model, &mut caps) != 0
+                || caps.rate != 16000
+                || !(0..=512).contains(&caps.count)
+                || (caps.count != 0 && caps.languages.is_null())
+            {
+                (self.sym.model_free)(model);
+                return Err("нужна совместимая модель распознавания речи 16 кГц".into());
+            }
+            for i in 0..caps.count {
+                let code = cstr_to_string(*caps.languages.add(i as usize));
+                if !code.is_empty()
+                    && code.len() <= 32
+                    && code
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+                {
+                    languages.push(code)
+                }
+            }
+        }
         // Открываем сессию с 1 вспомогательным потоком CPU (замер: вдвое меньше CPU без потери качества)
         let mut sp = TranscribeSessionParams::default();
         let mut session: *mut c_void = std::ptr::null_mut();
@@ -625,10 +719,12 @@ impl TranscribeLib {
             model,
             session,
             device_handle: device.handle,
-            device_id: device.id.clone(),
+
             device_name: device.description.clone(),
             vram_used_mb,
             free_before,
+            languages,
+            max_ms: caps.max_ms,
         })
     }
 
@@ -637,12 +733,12 @@ impl TranscribeLib {
         match st {
             TRANSCRIBE_ERR_OOM => format!("не хватило видеопамяти на {gpu} → закрой тяжёлую игру/приложение или выбери другую карту"),
             TRANSCRIBE_ERR_BACKEND => format!("сбой Vulkan на {gpu} ({raw}) → обнови драйвер видеокарты или выбери другую карту"),
-            TRANSCRIBE_ERR_FILE_NOT_FOUND => "файл модели GigaAM-Dev не найден → нажми «Скачать» в настройках".into(),
+            TRANSCRIBE_ERR_FILE_NOT_FOUND => "файл модели не найден → нажми «Скачать» в настройках".into(),
             TRANSCRIBE_ERR_GGUF | TRANSCRIBE_ERR_UNSUPPORTED_ARCH | TRANSCRIBE_ERR_UNSUPPORTED_VARIANT => {
-                format!("файл модели не прочитался ({raw}) → скачай GigaAM-Dev заново")
+                format!("файл модели не прочитался ({raw}) → выбери совместимую речевую GGUF")
             }
             TRANSCRIBE_ERR_BAD_STRUCT_SIZE => "несовпадение ABI движка → скачай движок заново".into(),
-            _ => format!("не удалось загрузить GigaAM-Dev на {gpu}: {raw}"),
+            _ => format!("не удалось загрузить модель на {gpu}: {raw}"),
         }
     }
 }
@@ -652,10 +748,12 @@ pub struct LoadedSession {
     model: *mut c_void,
     session: *mut c_void,
     device_handle: *mut c_void,
-    pub device_id: String,
+
     pub device_name: String,
     pub vram_used_mb: Option<u64>,
     free_before: Option<u64>,
+    pub languages: Vec<String>,
+    pub max_ms: i64,
 }
 
 unsafe impl Send for LoadedSession {}
@@ -682,14 +780,17 @@ impl LoadedSession {
 
     /// Короткий фоновый прогрев пайплайнов Vulkan (0,5 с тишины) и уточнение занятой видеопамяти.
     /// Ошибка прогрева возвращается наверх, чтобы сломанная сессия не выдавалась за «Загружена».
-    pub fn warmup(&mut self) -> Result<(), String> {
+    pub fn warmup(&mut self, abort: &AtomicBool) -> Result<(), String> {
         let silence = vec![0.0f32; 8_000];
-        let abort = AtomicBool::new(false);
-        match self.transcribe(&silence, &abort) {
-            Ok(_) | Err(RunError::Aborted) => {}
+        match self.transcribe(&silence, abort, None) {
+            Ok(_) => {}
+            Err(RunError::Aborted) => return Err("проверка отменена".into()),
             Err(RunError::Failed(e) | RunError::BackendFailed(e)) => return Err(e),
         }
-        if let (Some(b), Some(a)) = (self.free_before, self.lib.device_free_memory(self.device_handle)) {
+        if let (Some(b), Some(a)) = (
+            self.free_before,
+            self.lib.device_free_memory(self.device_handle),
+        ) {
             if b > a {
                 self.vram_used_mb = Some((b - a) / (1024 * 1024));
             }
@@ -698,17 +799,36 @@ impl LoadedSession {
     }
 
     /// Распознавание 16 кГц моно float32 PCM с поддержкой отмены через `abort`.
-    pub fn transcribe(&mut self, pcm: &[f32], abort: &AtomicBool) -> Result<RunOutput, RunError> {
+    pub fn transcribe(
+        &mut self,
+        pcm: &[f32],
+        abort: &AtomicBool,
+        language: Option<&str>,
+    ) -> Result<RunOutput, RunError> {
         if pcm.is_empty() {
-            return Ok(RunOutput { text: String::new(), timings: TranscribeTimings::default() });
+            return Ok(RunOutput {
+                text: String::new(),
+                timings: TranscribeTimings::default(),
+            });
         }
         if abort.load(Ordering::Relaxed) {
             return Err(RunError::Aborted);
         }
+        if self.max_ms > 0 && pcm.len() as i64 > self.max_ms.saturating_mul(16) {
+            return Err(RunError::Failed(
+                "запись слишком длинная для локальной модели".into(),
+            ));
+        }
+        let hint = language
+            .map(|v| CString::new(v).map_err(|_| RunError::Failed("неподходящий язык".into())))
+            .transpose()?;
         let lib = self.lib();
         let mut rp = TranscribeRunParams::default();
         unsafe {
             (lib.sym.run_params_init)(&mut rp);
+            if let Some(h) = &hint {
+                rp.language = h.as_ptr();
+            }
             rp.task = TRANSCRIBE_TASK_TRANSCRIBE;
             rp.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
             (lib.sym.set_abort_callback)(
@@ -718,7 +838,12 @@ impl LoadedSession {
             );
         }
         let status = unsafe {
-            (lib.sym.run)(self.session, pcm.as_ptr(), pcm.len().min(c_int::MAX as usize) as c_int, &rp)
+            (lib.sym.run)(
+                self.session,
+                pcm.as_ptr(),
+                pcm.len().min(c_int::MAX as usize) as c_int,
+                &rp,
+            )
         };
         // Сразу снимаем указатель на abort (он стековый/внешний)
         unsafe {
@@ -735,15 +860,28 @@ impl LoadedSession {
                     self.device_name
                 ))),
                 TRANSCRIBE_ERR_BACKEND => Err(RunError::BackendFailed(format!(
-                    "сбой Vulkan на {} ({raw}) → попробуй снова или повтори онлайн",
+                    "сбой Vulkan на {} ({raw}) → попробуй снова",
                     self.device_name
                 ))),
-                TRANSCRIBE_ERR_INPUT_TOO_LONG => Err(RunError::Failed("запись слишком длинная для локальной модели".into())),
-                TRANSCRIBE_ERR_INPUT_TOO_SHORT => Err(RunError::Failed("запись слишком короткая → скажи ещё раз".into())),
-                _ => Err(RunError::BackendFailed(format!("GigaAM-Dev не справилась ({raw})"))),
+                TRANSCRIBE_ERR_INPUT_TOO_LONG => Err(RunError::Failed(
+                    "запись слишком длинная для локальной модели".into(),
+                )),
+                TRANSCRIBE_ERR_INPUT_TOO_SHORT => Err(RunError::Failed(
+                    "запись слишком короткая → скажи ещё раз".into(),
+                )),
+                _ => Err(RunError::BackendFailed(format!(
+                    "модель не справилась ({raw})"
+                ))),
             };
         }
-        let text = unsafe { cstr_to_string((lib.sym.full_text)(self.session)) }.trim().to_string();
+        if unsafe { (lib.sym.truncated)(self.session) } {
+            return Err(RunError::Failed(
+                "неполный ответ модели → сократи запись".into(),
+            ));
+        }
+        let text = unsafe { cstr_to_string((lib.sym.full_text)(self.session)) }
+            .trim()
+            .to_string();
         let mut timings = TranscribeTimings::default();
         unsafe {
             (lib.sym.timings_init)(&mut timings);
@@ -770,32 +908,6 @@ impl Drop for LoadedSession {
     }
 }
 
-/// WAV PCM 16 бит → 16 кГц моно `f32` для `transcribe_run`.
-pub fn wav_to_pcm16k_f32(wav: &[u8]) -> Result<Vec<f32>, String> {
-    let (rate, channels, data) =
-        parse_wav(wav).ok_or_else(|| "некорректный WAV (нужен PCM 16 бит)".to_string())?;
-    let ch = usize::from(channels.max(1));
-    let mut mono = Vec::with_capacity(data.len() / (2 * ch));
-    let samples: Vec<f32> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
-        .collect();
-    if ch == 1 {
-        mono = samples;
-    } else {
-        for frame in samples.chunks(ch) {
-            mono.push(frame.iter().sum::<f32>() / frame.len() as f32);
-        }
-    }
-    if rate == dsp::TARGET_RATE {
-        Ok(mono)
-    } else {
-        Ok(dsp::resample(&mono, rate, dsp::TARGET_RATE))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,12 +916,27 @@ mod tests {
     /// Сверка размеров, выравниваний и смещений полей с `STRUCT_LAYOUT` из transcribe.cpp 0.6.0.
     #[test]
     fn abi_struct_layouts_match_transcribe_0_6_0() {
-        assert_eq!((size_of::<TranscribeBackendInitParams>(), align_of::<TranscribeBackendInitParams>()), (24, 8));
+        assert_eq!(
+            (
+                size_of::<TranscribeBackendInitParams>(),
+                align_of::<TranscribeBackendInitParams>()
+            ),
+            (24, 8)
+        );
         assert_eq!(offset_of!(TranscribeBackendInitParams, struct_size), 0);
         assert_eq!(offset_of!(TranscribeBackendInitParams, artifact_dir), 8);
-        assert_eq!(offset_of!(TranscribeBackendInitParams, allowed_backends), 16);
+        assert_eq!(
+            offset_of!(TranscribeBackendInitParams, allowed_backends),
+            16
+        );
 
-        assert_eq!((size_of::<TranscribeDeviceInfo>(), align_of::<TranscribeDeviceInfo>()), (72, 8));
+        assert_eq!(
+            (
+                size_of::<TranscribeDeviceInfo>(),
+                align_of::<TranscribeDeviceInfo>()
+            ),
+            (72, 8)
+        );
         assert_eq!(offset_of!(TranscribeDeviceInfo, struct_size), 0);
         assert_eq!(offset_of!(TranscribeDeviceInfo, name), 8);
         assert_eq!(offset_of!(TranscribeDeviceInfo, description), 16);
@@ -820,20 +947,38 @@ mod tests {
         assert_eq!(offset_of!(TranscribeDeviceInfo, device_type), 56);
         assert_eq!(offset_of!(TranscribeDeviceInfo, device_uuid), 64);
 
-        assert_eq!((size_of::<TranscribeModelLoadParams>(), align_of::<TranscribeModelLoadParams>()), (32, 8));
+        assert_eq!(
+            (
+                size_of::<TranscribeModelLoadParams>(),
+                align_of::<TranscribeModelLoadParams>()
+            ),
+            (32, 8)
+        );
         assert_eq!(offset_of!(TranscribeModelLoadParams, struct_size), 0);
         assert_eq!(offset_of!(TranscribeModelLoadParams, backend), 8);
         assert_eq!(offset_of!(TranscribeModelLoadParams, device), 16);
         assert_eq!(offset_of!(TranscribeModelLoadParams, no_mmap), 24);
         assert_eq!(offset_of!(TranscribeModelLoadParams, metadata_only), 25);
 
-        assert_eq!((size_of::<TranscribeSessionParams>(), align_of::<TranscribeSessionParams>()), (24, 8));
+        assert_eq!(
+            (
+                size_of::<TranscribeSessionParams>(),
+                align_of::<TranscribeSessionParams>()
+            ),
+            (24, 8)
+        );
         assert_eq!(offset_of!(TranscribeSessionParams, struct_size), 0);
         assert_eq!(offset_of!(TranscribeSessionParams, n_threads), 8);
         assert_eq!(offset_of!(TranscribeSessionParams, kv_type), 12);
         assert_eq!(offset_of!(TranscribeSessionParams, n_ctx), 16);
 
-        assert_eq!((size_of::<TranscribeRunParams>(), align_of::<TranscribeRunParams>()), (112, 8));
+        assert_eq!(
+            (
+                size_of::<TranscribeRunParams>(),
+                align_of::<TranscribeRunParams>()
+            ),
+            (112, 8)
+        );
         assert_eq!(offset_of!(TranscribeRunParams, struct_size), 0);
         assert_eq!(offset_of!(TranscribeRunParams, task), 8);
         assert_eq!(offset_of!(TranscribeRunParams, timestamps), 12);
@@ -851,21 +996,16 @@ mod tests {
         assert_eq!(offset_of!(TranscribeRunParams, prefix), 96);
         assert_eq!(offset_of!(TranscribeRunParams, transcript_style), 104);
 
-        assert_eq!((size_of::<TranscribeTimings>(), align_of::<TranscribeTimings>()), (24, 8));
+        assert_eq!(
+            (
+                size_of::<TranscribeTimings>(),
+                align_of::<TranscribeTimings>()
+            ),
+            (24, 8)
+        );
         assert_eq!(offset_of!(TranscribeTimings, load_ms), 8);
         assert_eq!(offset_of!(TranscribeTimings, mel_ms), 12);
         assert_eq!(offset_of!(TranscribeTimings, encode_ms), 16);
         assert_eq!(offset_of!(TranscribeTimings, decode_ms), 20);
-    }
-
-    #[test]
-    fn wav_roundtrip_to_f32() {
-        let w = dsp::wav(&[0, 16384, -16384, 32767], 16_000);
-        let pcm = wav_to_pcm16k_f32(&w).unwrap();
-        assert_eq!(pcm.len(), 4);
-        assert!((pcm[0] - 0.0).abs() < 1e-6);
-        assert!((pcm[1] - 0.5).abs() < 1e-4);
-        assert!((pcm[2] + 0.5).abs() < 1e-4);
-        assert!((pcm[3] - 1.0).abs() < 1e-3);
     }
 }

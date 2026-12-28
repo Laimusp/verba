@@ -14,6 +14,15 @@ const LANG: u16 = 0x0409;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=asr/manifest.json");
+    println!("cargo:rerun-if-changed=target/asr/qed-asr.exe");
+    let bundle = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("target/asr/qed-asr.exe");
+    println!("cargo:rustc-check-cfg=cfg(bundled_asr)");
+    if bundle.is_file() {
+        println!("cargo:rustc-cfg=bundled_asr");
+    } else {
+        println!("cargo:warning=Run node asr/prepare.mjs before building a standalone Verba.exe");
+    }
     println!("cargo:rerun-if-changed=assets/verba.ico");
     // окно настроек: .slint → Rust; стиль fluent — палитра светлой и тёмной темы по системе
     let slint = slint_build::CompilerConfiguration::new().with_style("fluent".into());

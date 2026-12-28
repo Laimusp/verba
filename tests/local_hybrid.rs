@@ -230,7 +230,7 @@ impl Harness {
                 LocalCmd::Install { .. } => "install",
                 LocalCmd::CancelInstall => "cancel_install",
                 LocalCmd::Load { .. } => "load",
-                LocalCmd::Unload => "unload",
+                LocalCmd::Unload | LocalCmd::Disconnect => "unload",
                 LocalCmd::Transcribe { .. } => "transcribe",
                 LocalCmd::Check { .. } => "check",
                 LocalCmd::Shutdown => "shutdown",
@@ -638,7 +638,7 @@ fn real_local_service_when_not_installed_fails_cleanly_without_network() {
     svc.send(LocalCmd::Transcribe {
         id: 7,
         wav,
-        device: None,
+        local: Default::default(),
         unload_after: false,
         abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -863,7 +863,7 @@ fn live_gpu_load_transcribe_and_unload() {
 
     // 2. Тёплый прогон (без сети, модель уже в видеопамяти)
     let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    svc.send(LocalCmd::Transcribe { id: 1, wav: wav.clone(), device: None, unload_after: false, abort });
+    svc.send(LocalCmd::Transcribe { id: 1, wav: wav.clone(), local: Default::default(), unload_after: false, abort });
     let ans = loop {
         if let LocalEvent::Transcribed { id: 1, result, .. } = ev_rx.recv_timeout(Duration::from_secs(30)).unwrap() {
             break result.expect("transcribe ok");
@@ -892,7 +892,7 @@ fn live_gpu_load_transcribe_and_unload() {
 
     // 4. Повторная загрузка + прогон с unload_after=true
     let abort2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    svc.send(LocalCmd::Transcribe { id: 2, wav, device: None, unload_after: true, abort: abort2 });
+    svc.send(LocalCmd::Transcribe { id: 2, wav, local: Default::default(), unload_after: true, abort: abort2 });
     let ans2 = loop {
         if let LocalEvent::Transcribed { id: 2, result, .. } = ev_rx.recv_timeout(Duration::from_secs(30)).unwrap() {
             break result.expect("transcribe 2 ok");

@@ -25,7 +25,7 @@ pub const MODEL_NAME: &str = "GigaAM-Dev Q8_0";
 pub const MODEL_FILENAME: &str = "GigaAM-Dev-Q8_0.gguf";
 pub const MODEL_URL: &str =
     "https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF/resolve/102584fc3d286fb9bbfdffdec223141fe8000a2f/GigaAM-Dev-Q8_0.gguf";
-pub const MODEL_SHA256: &str = "058bf20a7e3ad2184b25178aa4ec00fcaf6f7622d4563641521d0e98f6b7448b";
+pub const MODEL_SHA256: &str = qed_asr::GIGA;
 pub const MODEL_BYTES: u64 = 255_076_352;
 
 /// Ключевые файлы движка, без которых Vulkan не запустится.

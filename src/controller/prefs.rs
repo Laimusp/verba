@@ -55,6 +55,8 @@ pub struct Prefs {
     codex_login: Line,
     codex_line: Line,
     pub(super) local_check_line: Line,
+    pub(super) local_models: Vec<crate::local::client::Model>,
+    pub(super) shared: bool,
     capture: Option<(HotkeyId, Instant)>,
     hotkey_warn: [String; 5],
     devices: Option<Vec<String>>,
@@ -289,6 +291,26 @@ impl Controller {
                     keep_loaded: self.cfg.local.keep_loaded && self.cfg.recognition_mode.uses_local(),
                 });
             }
+            Cmd::LocalModel(_) | Cmd::LocalLanguage(_) => {
+                if self.prefs.local_check_line.is_busy() {
+                    return;
+                }
+                let current = self.cfg.local.model.as_deref().unwrap_or(qed_asr::GIGA);
+                let (model, language) = match cmd {
+                    Cmd::LocalModel(i) => {
+                        let Some(m) = self.prefs.local_models.get(i) else { return };
+                        (m.id.clone(), None)
+                    }
+                    Cmd::LocalLanguage(index) => {
+                        let Some(m) = self.prefs.local_models.iter().find(|m| m.id == current) else { return };
+                        let language = if index == 0 { None } else { m.languages.get(index - 1).cloned() };
+                        (m.id.clone(), language)
+                    }
+                    _ => unreachable!(),
+                };
+                self.prefs.local_check_line = Line::busy("Проверяю модель…");
+                self.local.send(LocalCmd::Choose { model, language, device: self.cfg.local.device.clone() });
+            }
             Cmd::LocalDevice(i) => {
                 let id = if i == 0 {
                     None
@@ -439,13 +461,13 @@ impl Controller {
         let line = match r {
             Ok(rep) => {
                 info!(
-                    "проверка GigaAM-Dev: {} (загрузка {} мс, прогон {} мс, vram {:?} МиБ)",
+                    "проверка модели: {} (загрузка {} мс, прогон {} мс, vram {:?} МиБ)",
                     rep.device, rep.load_ms, rep.run_ms, rep.vram_used_mb
                 );
                 Line::ok(format!("Модель работает · {}", sec(rep.run_ms)))
             }
             Err(e) => {
-                info!("проверка GigaAM-Dev: ошибка: {e}");
+                info!("проверка модели: ошибка: {e}");
                 Line::err(e)
             }
         };
@@ -892,7 +914,7 @@ impl Controller {
             if let RuntimeState::Error(e) = &self.local_snap.runtime {
                 return Line::err(e.clone());
             }
-            return Line::busy("Не установлена · скачать около 273 МБ");
+            return Line::busy("Не установлена · скачать около 255 МБ");
         }
         if self.local_snap.restart_needed {
             return Line::busy("Движок обновлён → перезапусти Verba");
@@ -909,9 +931,10 @@ impl Controller {
             }
         }
         match &self.local_snap.runtime {
-            RuntimeState::NotInstalled => Line::busy("Не установлена · скачать около 273 МБ"),
+            RuntimeState::NotInstalled => Line::busy("Не установлена · скачать около 255 МБ"),
             RuntimeState::Unloaded => Line::ok("Установлена, выгружена из памяти"),
             RuntimeState::Loading { .. } => Line::busy("Загружаю в видеопамять…"),
+            RuntimeState::Loaded { .. } if self.prefs.shared => Line::ok("Одна загрузка модели с QED"),
             RuntimeState::Loaded { vram_used_mb, .. } => match vram_used_mb {
                 Some(m) => Line::ok(format!("Загружена · {m} МиБ видеопамяти")),
                 None => Line::ok("Загружена"),
@@ -923,7 +946,7 @@ impl Controller {
     fn mode_summary_lines(&self) -> (String, String) {
         let online_name = self.cfg.engine.label();
         let summary = match self.cfg.recognition_mode {
-            RecognitionMode::Local => "GigaAM-Dev · Звук остаётся на компьютере".into(),
+            RecognitionMode::Local => "Звук остаётся на компьютере".into(),
             RecognitionMode::Online => format!("{online_name} · Звук отправляется в облако"),
             RecognitionMode::Hybrid => String::new(),
         };
@@ -986,7 +1009,22 @@ impl Controller {
 
         let (mode_summary, hybrid_online_dest) = self.mode_summary_lines();
         let (local_devices, local_device) = self.local_device_options();
-
+        let current = self.cfg.local.model.as_deref().unwrap_or(qed_asr::GIGA);
+        let mut local_models: Vec<_> = p
+            .local_models
+            .iter()
+            .map(|m| format!("{} · {}", m.name, m.id.chars().take(6).collect::<String>()))
+            .collect();
+        let local_model = p.local_models.iter().position(|m| m.id == current).unwrap_or_else(|| {
+            local_models.push(if current == qed_asr::GIGA { "GigaAM-Dev Q8_0" } else { "Модель недоступна" }.into());
+            local_models.len() - 1
+        });
+        let mut local_languages = vec!["Авто".to_string()];
+        if let Some(model) = p.local_models.get(local_model) {
+            local_languages.extend(model.languages.clone());
+        }
+        let local_language =
+            local_languages.iter().position(|lang| Some(lang) == self.cfg.local.language.as_ref()).unwrap_or_default();
         let (local_install_percent, local_install_detail) = match &self.local_snap.install {
             InstallState::Working { stage, step, steps, percent, downloaded, total } => {
                 let prefix = if *steps > 1 { format!("{step} из {steps} · ") } else { String::new() };
@@ -1062,6 +1100,7 @@ impl Controller {
                 || (!self.local_snap.installed() && matches!(self.local_snap.runtime, RuntimeState::Error(_))),
             local_status: self.local_status_line(),
             local_check_line: p.local_check_line.clone(),
+            local_models,local_model,local_languages,local_language,
             local_devices,
             local_device,
             local_keep_loaded: self.cfg.local.keep_loaded,

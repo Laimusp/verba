@@ -88,6 +88,10 @@ export struct View {
     local-install-can-retry: bool,
     local-status: Line,
     local-check-line: Line,
+    local-models: [string],
+    local-model: int,
+    local-languages: [string],
+    local-language: int,
     local-devices: [string],
     local-device: int,
     local-keep-loaded: bool,
@@ -764,7 +768,7 @@ export component SettingsWindow inherits Window {
                                     Text {
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
-                                        text: "На компьютере · GigaAM-Dev";
+                                        text: "На компьютере";
                                         color: Theme.fg2;
                                         font-size: Theme.fs-small;
                                         overflow: elide;
@@ -854,8 +858,23 @@ export component SettingsWindow inherits Window {
                         // Локальный движок: показываем только в режимах «На компьютере» и «Гибрид»
                         if root.view.recognition-mode == 0 || root.view.recognition-mode == 2: Card {
                             Row {
-                                title: "GigaAM-Dev Q8_0";
-                                hint: "Распознаёт на видеокарте без интернета";
+                                title: "Модель";
+                                hint: "Звук остаётся на компьютере";
+                                Select {
+                                    width: 288px;
+                                    options: root.view.local-models;
+                                    selected: root.view.local-model;
+                                    select(i) => { root.act("local-model", "\{i}"); }
+                                }
+                            }
+                            if root.view.local-languages.length > 1: Row {
+                                title: "Язык";
+                                Select {
+                                    width: 288px;
+                                    options: root.view.local-languages;
+                                    selected: root.view.local-language;
+                                    select(i) => { root.act("local-language", "\{i}"); }
+                                }
                             }
                             if root.view.local-status.state != 0: Status { line: root.view.local-status; }
                             if root.view.local-installing: VerticalLayout {

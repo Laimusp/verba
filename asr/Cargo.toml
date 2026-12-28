@@ -1,0 +1,16 @@
+[package]
+name = "qed-asr"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros"] }
+windows = { version = "0.61", features = ["Win32_Foundation","Win32_System_LibraryLoader","Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_Threading","Win32_Security","Win32_Security_Authorization","Win32_System_Pipes","Win32_Storage_FileSystem"] }

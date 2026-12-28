@@ -81,7 +81,7 @@ pub enum ActiveBackend {
 impl ActiveBackend {
     pub fn label(self) -> &'static str {
         match self {
-            ActiveBackend::Local => "GigaAM-Dev",
+            ActiveBackend::Local => "На компьютере",
             ActiveBackend::Online(e) => e.label(),
         }
     }
@@ -169,6 +169,7 @@ struct InFlight {
 }
 
 struct Dictation {
+    local: crate::config::LocalConfig,
     id: u64,
     /// чем распознаётся: фиксируется при нажатии хоткея или явном повторе
     backend: ActiveBackend,
@@ -216,8 +217,9 @@ struct Dictation {
 }
 
 impl Dictation {
-    fn new(id: u64, backend: ActiveBackend, origin: AudioOrigin) -> Self {
+    fn new(id: u64, backend: ActiveBackend, origin: AudioOrigin, local: crate::config::LocalConfig) -> Self {
         Self {
+            local,
             id,
             backend,
             origin,
@@ -496,6 +498,7 @@ impl Controller {
             c.ui.notify(words::no_key());
         }
         c.apply_route();
+        c.local.send(LocalCmd::Configure{model:c.cfg.local.model.clone(),language:c.cfg.local.language.clone()});
         if c.cfg.recognition_mode.uses_local() {
             // Прогрев и сканирование карт — вне UI-потока
             c.local.send(LocalCmd::Probe { discover_devices: true });
@@ -760,7 +763,7 @@ impl Controller {
         let target = self.capture_target();
         self.recording = Some(RecordingState { id, pressed_at, trigger, binding, backend });
         self.mods_released_since = None;
-        let mut d = Dictation::new(id, backend, origin);
+        let mut d = Dictation::new(id, backend, origin, self.cfg.local.clone());
         d.pressed_at = Some(pressed_at);
         d.paste = !self.locked;
         d.target = target;
@@ -986,7 +989,7 @@ impl Controller {
         } else {
             (self.capture_target(), false)
         };
-        let mut d = Dictation::new(id, backend, p.origin);
+        let mut d = Dictation::new(id, backend, p.origin, self.cfg.local.clone());
         d.paste = !self.locked;
         d.copy_only = copy_only;
         d.retry = true;
@@ -1122,13 +1125,13 @@ impl Controller {
                     }
                     let (short, detail) = if self.cfg.recognition_mode == RecognitionMode::Hybrid {
                         (
-                            "Скачай GigaAM-Dev или повтори онлайн",
-                            "GigaAM-Dev не установлена — скачай в настройках или повтори эту запись онлайн".to_string(),
+                            "Установи модель или повтори онлайн",
+                            "Модель не установлена — скачай в настройках или повтори эту запись онлайн".to_string(),
                         )
                     } else {
                         (
-                            "Скачай GigaAM-Dev в настройках",
-                            "GigaAM-Dev не установлена — открой настройки и нажми «Скачать»".to_string(),
+                            "Установи модель в настройках",
+                            "Модель не установлена — открой настройки и нажми «Скачать»".to_string(),
                         )
                     };
                     self.update_pending_error(&detail);
@@ -1146,10 +1149,11 @@ impl Controller {
                 self.local_manual_unloaded = false;
                 self.local_idle_unloaded = false;
                 self.local_unload_pending = unload_after;
+                let local=self.dictations[&id].local.clone();
                 self.local.send(LocalCmd::Transcribe {
                     id,
                     wav,
-                    device: self.cfg.local.device.clone(),
+                    local,
                     unload_after,
                     abort,
                 });
@@ -1230,6 +1234,41 @@ impl Controller {
 
     fn on_local(&mut self, e: LocalEvent) {
         match e {
+            LocalEvent::Catalog(models) => {
+                self.prefs.local_models = models;
+                self.publish();
+            }
+            LocalEvent::Shared(shared) => {
+                if self.prefs.shared != shared {
+                    self.prefs.shared = shared;
+                    self.publish();
+                }
+            }
+            LocalEvent::Chosen { model, language, device, result } => {
+                match result {
+                    Ok(()) if self.cfg.local.device == device => {
+                        self.prefs.local_check_line = crate::settings::Line::default();
+                        let mut next = self.cfg.clone();
+                        next.local.model = Some(model);
+                        next.local.language = language;
+                        let path = self.paths.config_file();
+                        match next.validate().and_then(|b| {
+                            config::save(&path, &next)
+                                .map(|_| b)
+                                .map_err(|_| "не удалось сохранить модель → проверь доступ к настройкам".to_string())
+                        }) {
+                            Ok(b) => {
+                                self.cfg_modified = config::modified(&path);
+                                self.adopt(next, b);
+                            }
+                            Err(e) => self.on_local_checked(Err(e)),
+                        }
+                    }
+                    Ok(()) => self.prefs.local_check_line = crate::settings::Line::default(),
+                    Err(e) => self.on_local_checked(Err(e)),
+                }
+                self.publish();
+            }
             LocalEvent::Snapshot(snap) => {
                 let became_loaded = snap.loaded() && !self.local_snap.loaded();
                 let just_finished_install = snap.installed() && !self.local_snap.installed();
@@ -1307,9 +1346,9 @@ impl Controller {
                         } else {
                             self.log_timing(&d, None);
                             let detail: String = if self.cfg.recognition_mode == RecognitionMode::Hybrid {
-                                "GigaAM-Dev не разобрала речь — скажи ещё раз или повтори онлайн".into()
+                                "Модель не разобрала речь — скажи ещё раз или повтори онлайн".into()
                             } else {
-                                "GigaAM-Dev не разобрала речь — скажи ещё раз".into()
+                                "Модель не разобрала речь — скажи ещё раз".into()
                             };
                             self.update_pending_error(&detail);
                             self.fail_short(id, "Не слышу речи — скажи ещё раз", detail);
@@ -1324,7 +1363,7 @@ impl Controller {
                         let short = if self.cfg.recognition_mode == RecognitionMode::Hybrid {
                             "Запись сохранена — повтор в трее"
                         } else {
-                            "Ошибка GigaAM-Dev — открой настройки"
+                            "Ошибка модели — открой настройки"
                         };
                         self.update_pending_error(&err);
                         self.fail_short(id, short, err);
@@ -1966,14 +2005,24 @@ impl Controller {
         let keep_turned_off = old_local.keep_loaded && !self.cfg.local.keep_loaded;
         let keep_turned_on = !old_local.keep_loaded && self.cfg.local.keep_loaded;
 
+        let model_changed = old_local.model != self.cfg.local.model || old_local.language != self.cfg.local.language;
+        if model_changed {
+            self.local.send(LocalCmd::Configure {
+                model: self.cfg.local.model.clone(),
+                language: self.cfg.local.language.clone(),
+            });
+        }
         if mode_left_local {
             // Unload в FIFO-очереди verba-local освободит видеопамять сразу после текущей операции
             self.local_manual_unloaded = false;
             self.local_idle_unloaded = false;
             self.local_auto_load_sent = false;
             self.local_unload_pending = true;
-            self.local.send(LocalCmd::Unload);
-        } else if mode_entered_local {
+            self.local.send(LocalCmd::Disconnect);
+        } else if mode_entered_local || (model_changed && self.cfg.recognition_mode.uses_local()) {
+            if model_changed {
+                self.local.send(LocalCmd::Unload);
+            }
             self.local_manual_unloaded = false;
             self.local_idle_unloaded = false;
             self.local_auto_load_sent = false;
@@ -2006,7 +2055,6 @@ impl Controller {
                 self.local.send(LocalCmd::Load { device: self.cfg.local.device.clone() });
             }
         }
-
         self.overlay.set_position(overlay);
         self.publish();
     }
@@ -2078,7 +2126,7 @@ impl Controller {
             {
                 let idle_limit = Duration::from_secs(u64::from(self.cfg.local.idle_unload_minutes) * 60);
                 if self.last_local_used.is_some_and(|t| now.duration_since(t) >= idle_limit) {
-                    info!("GigaAM-Dev: простой {} мин — выгружаю из видеопамяти", self.cfg.local.idle_unload_minutes);
+                    info!("Локальная модель: простой {} мин — выгружаю из видеопамяти", self.cfg.local.idle_unload_minutes);
                     self.local_idle_unloaded = true;
                     self.local_unload_pending = true;
                     self.local.send(LocalCmd::Unload);
