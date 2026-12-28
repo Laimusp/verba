@@ -6,7 +6,7 @@
 
 <img alt="Windows 10 и 11" src="https://img.shields.io/badge/Windows_10_·_11-2c2a26?style=flat-square">
 <img alt="Rust" src="https://img.shields.io/badge/Rust-2c2a26?style=flat-square&labelColor=1b1917&logo=rust&logoColor=e5484d">
-<img alt="OpenRouter или ChatGPT" src="https://img.shields.io/badge/OpenRouter_·_ChatGPT-2c2a26?style=flat-square">
+<img alt="GigaAM-Dev, OpenRouter или ChatGPT" src="https://img.shields.io/badge/GigaAM--Dev_·_OpenRouter_·_ChatGPT-2c2a26?style=flat-square">
 <img alt="MIT" src="https://img.shields.io/badge/MIT-2c2a26?style=flat-square">
 
 <br><br>
@@ -27,9 +27,14 @@
 
 ## Как работает
 
-<img src="docs/readme/flow.svg" alt="Держишь Ctrl+Space и говоришь → запись 16 кГц без тишины → OpenRouter или ChatGPT → текст в поле, где был курсор; около 1 с от отпускания" width="100%">
+<img src="docs/readme/flow.svg" alt="Держишь Ctrl+Space и говоришь → запись 16 кГц без тишины → GigaAM-Dev на видеокарте, OpenRouter или ChatGPT → текст в поле, где был курсор" width="100%">
 
-Поле запоминается при нажатии: ушёл в другое окно, пока говорил, — текст всё равно встанет туда. Прежний буфер обмена возвращается. Запись хранится, пока не распознана: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> отправит её снова.
+Три режима распознавания — в окне настроек («Распознавание») и в меню трея:
+- **На компьютере** — локальная русская модель **GigaAM-Dev Q8_0** на видеокарте через `transcribe.cpp 0.6.0` (Vulkan). Работает без интернета после скачивания, звук не покидает компьютер, без скрытого отката на CPU или в сеть.
+- **Онлайн** — OpenRouter (по ключу) или ChatGPT по входу Codex (по подписке).
+- **Гибрид** — основная клавиша диктует локально, отдельная настраиваемая клавиша (по умолчанию не задана) — один раз через облако. При сбое можно явно повторить ту же запись другим движком; без явного выбора локальный звук наружу не уходит.
+
+Поле запоминается при нажатии: ушёл в другое окно, пока говорил, — текст всё равно встанет туда. Прежний буфер обмена возвращается. Запись хранится, пока не распознана: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> повторит её тем же путём.
 
 <br>
 
@@ -49,23 +54,25 @@
 
 <img src="docs/readme/keys.svg" alt="Ctrl+Space — диктовка, Esc — отмена, Ctrl+Alt+P — пауза, Ctrl+Alt+V — вставить последнее" width="100%">
 
-Диктовка — держать, нажал-включил или гибрид: короткое нажатие фиксирует запись, долгое — держать.
+Диктовка — держать, нажал-включил или клик/удержание (короткое нажатие фиксирует запись, долгое — держать). В режиме «Гибрид» можно дополнительно задать отдельную клавишу для разового онлайна.
 
 <br>
 
 ## Установка
 
-Нужны Windows 10 или 11 x64 и Rust stable.
+Нужны Windows 10 или 11 x64, стандартный [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) и (для сборки из исходников) Rust stable. Для локального распознавания — видеокарта с актуальным драйвером Vulkan.
 
 ```powershell
 git clone https://github.com/Laimusp/verba.git
 cd verba
 cargo build --release
-.\target\release\verba.exe           # окно настроек: ключ OpenRouter, модель, хоткеи; значок в трее
+.\target\release\verba.exe           # окно настроек: режим, модель, хоткеи; значок в трее
 ```
 
 > [!TIP]
-> Без ключа OpenRouter — по подписке ChatGPT: `codex login` в Codex CLI, затем в окне Verba «Распознавание» → ChatGPT.
+> **Без облака и подписок:** в окне Verba выбери «Распознавание» → **На компьютере** (или **Гибрид**) и нажми **Скачать**. Verba сама скачает и проверит по SHA-256 движок `transcribe.cpp 0.6.0` (Vulkan, ~17 МБ) и модель `GigaAM-Dev Q8_0` (~255 МБ) в `%LOCALAPPDATA%\Verba\local` — Python или сторонние приложения не нужны.
+>
+> **Онлайн без ключа OpenRouter:** по подписке ChatGPT — `codex login` в Codex CLI, затем в окне Verba «Распознавание» → **Онлайн** (или **Гибрид**) → **ChatGPT**.
 
 <br>
 
@@ -102,13 +109,15 @@ Verba и Handy ловят один и тот же <kbd>Ctrl</kbd>+<kbd>Space</kb
 ## Справочник
 
 <details>
-<summary><b>Движок</b></summary>
+<summary><b>Движок и режимы</b></summary>
 
 <br>
 
-- **OpenRouter** — по ключу; модель — в окне Verba (список OpenRouter или по имени) или в трее «Движок и модель», по умолчанию `openai/gpt-transcribe`.
-- **ChatGPT по входу Codex** — по подписке. Verba читает `%USERPROFILE%\.codex\auth.json` (или `%CODEX_HOME%`) и никогда его не пишет: истекающий вход обновляет сам Codex через `codex app-server`. Codex не на PATH — путь в `codex.program`. Адрес распознавания у ChatGPT непубличный: может перестать работать с обновлением Codex.
-- Смена движка действует со следующей диктовки. «Проверить» в окне Verba или `verba codex check [запись.wav]` проходит весь путь и показывает задержку.
+- **На компьютере (GigaAM-Dev Q8_0)** — локальное распознавание на выбранной видеокарте Vulkan через `transcribe.cpp 0.6.0` (MIT). Скачивается по кнопке «Скачать» с проверкой контрольных сумм SHA-256 и ABI. Скрытого перехода на CPU или в сеть нет. По умолчанию модель держится в видеопамяти (~314 МиБ VRAM) ради быстрого отклика; доступны ручная выгрузка и выгрузка после простоя (5 / 15 / 30 мин). При отключении локального режима память освобождается сразу после текущей операции.
+- **Онлайн: OpenRouter** — по ключу; модель — в окне Verba (список OpenRouter или по имени) или в трее «Распознавание», по умолчанию `openai/gpt-transcribe`.
+- **Онлайн: ChatGPT по входу Codex** — по подписке. Verba читает `%USERPROFILE%\.codex\auth.json` (или `%CODEX_HOME%`) и никогда его не пишет: истекающий вход обновляет сам Codex через `codex app-server`. Codex не на PATH — путь в `codex.program`. Адрес распознавания у ChatGPT непубличный: может перестать работать с обновлением Codex.
+- **Гибрид** — основная клавиша диктует локально на GigaAM-Dev, отдельная настраиваемая клавиша (по умолчанию не задана) — один раз через выбранный онлайн-движок. При локальном сбое запись остаётся на диске и не уходит наружу сама; её можно явно отправить онлайн из меню трея или окна настроек. При сбое онлайна запись можно повторить локально.
+- Смена режима и движка из трея действует со следующей диктовки. При обновлении с прежней версии сохраняются прежний онлайн-движок, ключи и хоткеи.
 
 </details>
 
@@ -118,6 +127,7 @@ Verba и Handy ловят один и тот же <kbd>Ctrl</kbd>+<kbd>Space</kb
 <br>
 
 - Настройки — окно Verba (щелчок по значку в трее); всё сохраняется в `%APPDATA%\Verba\config.json` и действует сразу. Правки файла руками тоже подхватываются на лету.
+- Локальный движок и веса — `%LOCALAPPDATA%\Verba\local` (`runtime\0.6.0-vulkan\` и `models\GigaAM-Dev-Q8_0.gguf`); `Verba.exe` остаётся одним переносимым файлом.
 - Лог — `%LOCALAPPDATA%\Verba\logs\verba.log`: фазы каждой диктовки, без текста и ключей.
 - Ключ OpenRouter и пароль прокси — Windows Credential Manager (`Verba/OpenRouter`, `Verba/Proxy`), не в JSON.
 - Прокси — HTTP, HTTPS, SOCKS4 или SOCKS5 в любой записи: окно Verba → «Распознавание» → «Прокси» (вид определится сам, видна задержка) или `verba proxy set "<строка>"`.
@@ -136,6 +146,9 @@ Verba и Handy ловят один и тот же <kbd>Ctrl</kbd>+<kbd>Space</kb
 | :- | :- |
 | `verba` | запустить: окно настроек и значок в трее; второй запуск показывает окно первого |
 | `verba --tray` | запустить в трей без окна — так стартует автозапуск |
+| `verba local install` | скачать и проверить (SHA-256) движок `transcribe.cpp 0.6.0` Vulkan и `GigaAM-Dev Q8_0` |
+| `verba local status` · `verba local devices` | состояние локальной установки · список видеокарт Vulkan |
+| `verba local check [ФАЙЛ.wav]` | проверить SHA-256, загрузить GigaAM-Dev на Vulkan, прогнать тест и выгрузить |
 | `verba key set [КЛЮЧ]` | сохранить ключ OpenRouter; без аргумента — из буфера обмена |
 | `verba key check` · `verba key clear` | проверить ключ · удалить |
 | `verba proxy set [СТРОКА]` · `verba proxy clear` | сохранить прокси (без аргумента — из буфера обмена) · убрать |
@@ -174,7 +187,7 @@ node docs/readme/src/render.mjs       # видео: сцена intro.html кад
 
 <br>
 
-Лицензия — MIT, файл `LICENSE`.
+Лицензия — MIT, файл `LICENSE`. Локальный движок [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT) и веса [GigaAM-Dev](https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF) (MIT, на базе `ai-sage/GigaAM-v4` MIT) скачиваются пользователем по требованию и в репозиторий не входят.
 
 <p align="center">
   <img src="docs/readme/mark.svg" alt="Verba" width="44">

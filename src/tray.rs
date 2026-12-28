@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
-use crate::config::Engine;
+use crate::config::{AudioOrigin, Engine, RecognitionMode};
 use crate::icons::{self, IconState};
 
 pub const WINDOW_CLASS: PCWSTR = w!("VerbaTray");
@@ -64,11 +64,22 @@ pub struct UiState {
     pub paused: bool,
     /// последняя ошибка (значок с красной точкой), пока не пройдёт удачная диктовка
     pub error: Option<String>,
+    pub recognition_mode: RecognitionMode,
     pub engine: String,
-    /// выбран движок «ChatGPT по входу Codex»
+    /// выбран онлайн-движок «ChatGPT по входу Codex»
     pub codex: bool,
     pub model: String,
     pub models: Vec<String>,
+    pub local_installed: bool,
+    pub local_loaded: bool,
+    pub local_loading: bool,
+    pub local_can_load: bool,
+    pub local_device: String,
+    /// фактический движок идущей диктовки (во время записи/распознавания), даже если режим уже переключили
+    pub active_engine: Option<String>,
+    /// идентификатор и происхождение нераспознанной записи, если она ждёт повтора
+    pub pending_id: Option<u64>,
+    pub pending_origin: Option<AudioOrigin>,
     /// последние диктовки, новые сверху
     pub history: Vec<String>,
     pub pause_label: String,
@@ -83,8 +94,14 @@ pub struct UiState {
 #[derive(Debug, Clone)]
 pub enum MenuCmd {
     TogglePause,
+    SelectRecognitionMode(RecognitionMode),
     SelectEngine(Engine),
     SelectModel(usize),
+    LocalLoad,
+    LocalUnload,
+    RetryPendingLocal(u64),
+    RetryPendingOnline(u64),
+    DiscardPending(u64),
     CopyHistory(usize),
     Exit,
 }
@@ -108,12 +125,20 @@ pub struct UiHandle {
 }
 
 impl UiHandle {
+    /// Заглушка для интеграционных тестов контроллера: без Win32-окна, состояние читается напрямую.
+    pub fn dummy() -> (UiHandle, Arc<Mutex<UiState>>) {
+        let state = Arc::new(Mutex::new(UiState::default()));
+        (UiHandle { hwnd: 0, state: state.clone() }, state)
+    }
+
     pub fn update(&self, f: impl FnOnce(&mut UiState)) {
         if let Ok(mut s) = self.state.lock() {
             f(&mut s);
         }
-        unsafe {
-            let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -123,8 +148,10 @@ impl UiHandle {
     }
 
     pub fn quit(&self) {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
@@ -266,12 +293,52 @@ fn short_model(m: &str) -> &str {
     m.rsplit('/').next().unwrap_or(m)
 }
 
-/// Чем распознаёт: модель OpenRouter или ChatGPT.
-fn engine_words(s: &UiState) -> String {
+fn online_short(s: &UiState) -> String {
     if s.codex {
-        "ChatGPT по входу Codex".into()
+        "ChatGPT".into()
+    } else if !s.model.is_empty() {
+        short_model(&s.model).into()
     } else {
-        format!("{} · {}", s.engine, short_model(&s.model))
+        "OpenRouter".into()
+    }
+}
+
+/// Чем распознаёт: для подсказки и шапки трея.
+fn engine_words(s: &UiState) -> String {
+    if matches!(s.status, Status::Recording | Status::Transcribing) {
+        if let Some(active) = &s.active_engine {
+            return active.clone();
+        }
+    }
+    match s.recognition_mode {
+        RecognitionMode::Local => {
+            if s.local_device.is_empty() {
+                "На компьютере · GigaAM-Dev".into()
+            } else {
+                format!("На компьютере · GigaAM-Dev ({})", s.local_device)
+            }
+        }
+        RecognitionMode::Online => {
+            if s.codex {
+                "Онлайн · ChatGPT по входу Codex".into()
+            } else {
+                format!("Онлайн · {} · {}", s.engine, short_model(&s.model))
+            }
+        }
+        RecognitionMode::Hybrid => format!("Гибрид · GigaAM-Dev и {}", online_short(s)),
+    }
+}
+
+fn header_engine(s: &UiState) -> String {
+    if matches!(s.status, Status::Recording | Status::Transcribing) {
+        if let Some(active) = &s.active_engine {
+            return active.clone();
+        }
+    }
+    match s.recognition_mode {
+        RecognitionMode::Local => "На компьютере · GigaAM-Dev".into(),
+        RecognitionMode::Online => format!("Онлайн · {}", online_short(s)),
+        RecognitionMode::Hybrid => format!("Гибрид · GigaAM-Dev и {}", online_short(s)),
     }
 }
 
@@ -305,10 +372,7 @@ impl Ctx {
     fn refresh(&mut self) {
         let (st, tip, balloons) = {
             let Ok(mut s) = self.state.lock() else { return };
-            let mut tip = format!("Verba — {}", status_words(&s));
-            if !s.model.is_empty() {
-                tip.push_str(&format!("\n{}", engine_words(&s)));
-            }
+            let mut tip = format!("Verba — {}\n{}", status_words(&s), engine_words(&s));
             if let Some(e) = &s.error {
                 tip.push_str(&format!("\n{e}"));
             }
@@ -361,7 +425,7 @@ impl Ctx {
             };
             let head = match &s.error {
                 Some(e) if s.status == Status::Ready && !s.paused => format!("Verba · {e}"),
-                _ => format!("Verba · {} · {}", status_words(&s), if s.codex { "ChatGPT" } else { short_model(&s.model) }),
+                _ => format!("Verba · {} · {}", status_words(&s), header_engine(&s)),
             };
             let head: String = head.chars().take(90).collect();
             add(menu, MF_STRING | MF_GRAYED, 1, &esc(&head));
@@ -369,14 +433,57 @@ impl Ctx {
             let _ = SetMenuDefaultItem(menu, 20, 0);
             add(menu, MF_STRING | if s.paused { MF_CHECKED } else { MF_STRING }, 2, &format!("Пауза\t{}", s.pause_label));
 
-            if let Ok(models) = CreatePopupMenu() {
-                let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
-                add(models, check(!s.codex), 10, "OpenRouter");
-                for (i, m) in s.models.iter().enumerate().take(50) {
-                    add(models, check(!s.codex && *m == s.model), 100 + i, &esc(&format!("      {m}")));
+            let busy = s.status != Status::Ready;
+            if let (Some(pid), Some(origin)) = (s.pending_id, s.pending_origin) {
+                if let Ok(pend) = CreatePopupMenu() {
+                    let online_name = if s.codex { "ChatGPT" } else { "OpenRouter" };
+                    let local_flags = if !busy && s.local_installed && s.local_can_load {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED
+                    };
+                    let online_flags = if !busy { MF_STRING } else { MF_STRING | MF_GRAYED };
+                    match origin {
+                        AudioOrigin::Local | AudioOrigin::Unknown => {
+                            add(pend, local_flags, 30, "На компьютере (GigaAM-Dev)");
+                            add(pend, online_flags, 31, &format!("Через {online_name}"));
+                        }
+                        AudioOrigin::Online => {
+                            add(pend, online_flags, 31, &format!("Через {online_name}"));
+                            add(pend, local_flags, 30, "На компьютере (GigaAM-Dev)");
+                        }
+                    }
+                    add(pend, MF_STRING, 32, "Убрать запись");
+                    add(menu, MF_POPUP, pend.0 as usize, "Повторить запись");
                 }
-                add(models, check(s.codex), 11, "ChatGPT по входу Codex");
-                add(menu, MF_POPUP, models.0 as usize, "Движок и модель");
+                let _ = pid;
+            }
+
+            let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+            if let Ok(rec) = CreatePopupMenu() {
+                add(rec, check(s.recognition_mode == RecognitionMode::Local), 40, "На компьютере");
+                add(rec, check(s.recognition_mode == RecognitionMode::Online), 41, "Онлайн");
+                add(rec, check(s.recognition_mode == RecognitionMode::Hybrid), 42, "Гибрид");
+                add(menu, MF_POPUP, rec.0 as usize, "Распознавание");
+            }
+            if s.recognition_mode.uses_online() {
+                if let Ok(onl) = CreatePopupMenu() {
+                    add(onl, check(!s.codex), 10, "OpenRouter");
+                    for (i, m) in s.models.iter().enumerate().take(50) {
+                        add(onl, check(!s.codex && *m == s.model), 100 + i, &esc(&format!("      {m}")));
+                    }
+                    add(onl, check(s.codex), 11, "ChatGPT по входу Codex");
+                    add(menu, MF_POPUP, onl.0 as usize, "Онлайн-движок");
+                }
+            }
+            if s.recognition_mode.uses_local() && s.local_installed {
+                if s.local_loaded {
+                    add(menu, MF_STRING, 51, "Выгрузить GigaAM-Dev");
+                } else if s.local_loading {
+                    add(menu, MF_STRING | MF_GRAYED, 52, "GigaAM-Dev загружается…");
+                } else if s.local_can_load {
+                    add(menu, MF_STRING, 50, "Загрузить GigaAM-Dev");
+                }
             }
             if let Ok(hist) = CreatePopupMenu() {
                 if s.history.is_empty() {
@@ -405,10 +512,19 @@ impl Ctx {
                 crate::settings::request_open();
                 return;
             }
+            let pid = s.pending_id.unwrap_or(0);
             let cmd = match cmd {
                 2 => Some(MenuCmd::TogglePause),
                 10 => Some(MenuCmd::SelectEngine(Engine::OpenRouter)),
                 11 => Some(MenuCmd::SelectEngine(Engine::Codex)),
+                30 => Some(MenuCmd::RetryPendingLocal(pid)),
+                31 => Some(MenuCmd::RetryPendingOnline(pid)),
+                32 => Some(MenuCmd::DiscardPending(pid)),
+                40 => Some(MenuCmd::SelectRecognitionMode(RecognitionMode::Local)),
+                41 => Some(MenuCmd::SelectRecognitionMode(RecognitionMode::Online)),
+                42 => Some(MenuCmd::SelectRecognitionMode(RecognitionMode::Hybrid)),
+                50 => Some(MenuCmd::LocalLoad),
+                51 => Some(MenuCmd::LocalUnload),
                 99 => Some(MenuCmd::Exit),
                 100..=149 => Some(MenuCmd::SelectModel(cmd - 100)),
                 200..=249 => Some(MenuCmd::CopyHistory(cmd - 200)),

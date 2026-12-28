@@ -2,11 +2,13 @@
 //! контроллеру. Поток трея и хук сеть не ждут никогда (CLAUDE.md §2). Здесь же живёт
 //! `codex app-server` (обновление входа Codex): его холодный старт до 20 с ждёт только диктовка.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use super::app_server::{AppServer, Timeouts};
 use super::codex::{self, Codex, CodexSetup, Renewer};
@@ -23,6 +25,8 @@ pub enum NetCmd {
     /// прогреть соединение движка (нажали хоткей); ключ — только OpenRouter
     Warm { engine: Engine, key: Option<String> },
     Transcribe { id: u64, job: Job, wav: Arc<Vec<u8>> },
+    /// отменить идущую онлайн-отправку (Esc во время распознавания)
+    Cancel { id: u64 },
     /// поменялся адрес или прокси OpenRouter
     SetRoute(Route),
     /// поменялись адрес, прокси или путь к codex движка Codex
@@ -49,6 +53,8 @@ pub enum NetEvent {
         /// что было со входом Codex; у OpenRouter — пусто
         trace: codex::Trace,
     },
+    /// подтверждение завершения отменённой онлайн-задачи
+    Cancelled { id: u64 },
     ProxyDetected { host: String, port: u16, kind: Option<ProxyKind> },
     /// статус и мс до ответа
     KeyChecked(Result<(u16, u64), String>),
@@ -65,6 +71,11 @@ pub struct NetService {
 }
 
 impl NetService {
+    /// Заглушка для интеграционных тестов контроллера.
+    pub fn from_channel(tx: mpsc::UnboundedSender<NetCmd>) -> Self {
+        Self { tx }
+    }
+
     pub fn spawn(route: Route, events: Sender<NetEvent>) -> std::io::Result<NetService> {
         let (tx, mut rx) = mpsc::unbounded_channel::<NetCmd>();
         std::thread::Builder::new().name("verba-net".into()).spawn(move || {
@@ -86,7 +97,9 @@ impl NetService {
                 // одно обновление входа на всё приложение — и через смену настроек Codex тоже
                 let renewer = Renewer::new(AppServer::new(Timeouts::default()));
                 let mut cx: Option<Arc<Codex>> = None;
+                let mut active: HashMap<u64, JoinHandle<()>> = HashMap::new();
                 while let Some(cmd) = rx.recv().await {
+                    active.retain(|_, h| !h.is_finished());
                     match cmd {
                         NetCmd::SetRoute(route) => {
                             if or.as_ref().is_some_and(|o| *o.route() == route) {
@@ -131,6 +144,18 @@ impl NetService {
                                 }
                             }
                         }
+                        NetCmd::Cancel { id } => {
+                            let ev = events.clone();
+                            if let Some(h) = active.remove(&id) {
+                                h.abort();
+                                tokio::spawn(async move {
+                                    let _ = h.await;
+                                    let _ = ev.send(NetEvent::Cancelled { id });
+                                });
+                            } else {
+                                let _ = ev.send(NetEvent::Cancelled { id });
+                            }
+                        }
                         NetCmd::Transcribe { id, job, wav } => {
                             let ev = events.clone();
                             let not_set = |engine| NetEvent::Transcribed {
@@ -146,7 +171,7 @@ impl NetService {
                                         let _ = ev.send(not_set(Engine::OpenRouter));
                                         continue;
                                     };
-                                    tokio::spawn(async move {
+                                    let h = tokio::spawn(async move {
                                         let sent_at = Instant::now();
                                         let result = o.transcribe(&key, &model, &wav, Hedge::default()).await;
                                         let _ = ev.send(NetEvent::Transcribed {
@@ -157,17 +182,19 @@ impl NetService {
                                             trace: codex::Trace::default(),
                                         });
                                     });
+                                    active.insert(id, h);
                                 }
                                 Job::Codex => {
                                     let Some(c) = cx.clone() else {
                                         let _ = ev.send(not_set(Engine::Codex));
                                         continue;
                                     };
-                                    tokio::spawn(async move {
+                                    let h = tokio::spawn(async move {
                                         let sent_at = Instant::now();
                                         let (result, trace) = c.transcribe(&wav, Hedge::default()).await;
                                         let _ = ev.send(NetEvent::Transcribed { id, engine: Engine::Codex, result, sent_at, trace });
                                     });
+                                    active.insert(id, h);
                                 }
                             }
                         }

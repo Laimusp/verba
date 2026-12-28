@@ -91,7 +91,9 @@ pub enum Position {
 enum Cmd {
     Position(Position),
     Recording,
+    RecordingBadge(String),
     Transcribing,
+    TranscribingBadge(String),
     Error(String),
     Flash(String),
     Hide,
@@ -139,9 +141,19 @@ impl Overlay {
         self.send(Cmd::Recording);
     }
 
+    /// Запись с короткой пометкой движка (в «Гибриде» для разового онлайна: «Онлайн · 0:04»).
+    pub fn recording_badge(&self, badge: &str) {
+        self.send(Cmd::RecordingBadge(badge.to_string()));
+    }
+
     /// Запись ушла распознаваться: волна замирает, вместо времени «Распознаю…».
     pub fn transcribing(&self) {
         self.send(Cmd::Transcribing);
+    }
+
+    /// Распознавание с короткой пометкой (в «Гибриде» для разового онлайна: «Онлайн…»).
+    pub fn transcribing_badge(&self, badge: &str) {
+        self.send(Cmd::TranscribingBadge(badge.to_string()));
     }
 
     /// Ошибка словами «что не так → что сделать» одной строкой; держится 5 с.
@@ -298,8 +310,8 @@ fn place(work: RECT, w: i32, h: i32, pos: Position, m: &Metrics) -> (i32, i32) {
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
     Hidden,
-    Recording { since: Instant },
-    Transcribing,
+    Recording { since: Instant, badge: Option<String> },
+    Transcribing { badge: Option<String> },
     Error { text: String, until: Instant },
 }
 
@@ -338,7 +350,13 @@ impl Model {
         match cmd {
             Cmd::Position(p) => self.position = p,
             Cmd::Recording => {
-                self.phase = Phase::Recording { since: now };
+                self.phase = Phase::Recording { since: now, badge: None };
+                self.flash = None;
+                self.bars.clear();
+                self.next_bar = now + TICK;
+            }
+            Cmd::RecordingBadge(b) => {
+                self.phase = Phase::Recording { since: now, badge: Some(one_line(&b)) };
                 self.flash = None;
                 self.bars.clear();
                 self.next_bar = now + TICK;
@@ -348,7 +366,14 @@ impl Model {
                 if !matches!(self.phase, Phase::Recording { .. }) {
                     self.bars.clear();
                 }
-                self.phase = Phase::Transcribing;
+                self.phase = Phase::Transcribing { badge: None };
+                self.flash = None;
+            }
+            Cmd::TranscribingBadge(b) => {
+                if !matches!(self.phase, Phase::Recording { .. }) {
+                    self.bars.clear();
+                }
+                self.phase = Phase::Transcribing { badge: Some(one_line(&b)) };
                 self.flash = None;
             }
             Cmd::Error(text) => {
@@ -429,8 +454,21 @@ impl Model {
         }
         match &self.phase {
             Phase::Hidden => None,
-            Phase::Recording { since } => Some(Body::Wave { live: true, label: clock(now - *since) }),
-            Phase::Transcribing => Some(Body::Wave { live: false, label: TRANSCRIBING.into() }),
+            Phase::Recording { since, badge } => {
+                let t = clock(now - *since);
+                let label = match badge {
+                    Some(b) if !b.is_empty() => format!("{b} · {t}"),
+                    _ => t,
+                };
+                Some(Body::Wave { live: true, label })
+            }
+            Phase::Transcribing { badge } => {
+                let label = match badge {
+                    Some(b) if !b.is_empty() => format!("{b}…"),
+                    _ => TRANSCRIBING.into(),
+                };
+                Some(Body::Wave { live: false, label })
+            }
             Phase::Error { text, .. } => Some(Body::Text { text: text.clone(), dot: Some(RED), center: false }),
         }
     }

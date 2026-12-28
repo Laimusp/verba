@@ -26,8 +26,11 @@ pub enum HotkeyMode {
 #[serde(default)]
 pub struct Hotkeys {
     pub dictate: String,
+    /// отдельное сочетание для разового онлайна в режиме «Гибрид»; None — не задано
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_dictate: Option<String>,
     pub mode: HotkeyMode,
-    /// гибрид: нажатие короче — запись остаётся включённой, длиннее — отпускание её заканчивает
+    /// гибрид нажатия: короче — запись остаётся включённой, длиннее — отпускание её заканчивает
     pub hybrid_hold_ms: u64,
     pub cancel: String,
     pub pause: String,
@@ -38,6 +41,7 @@ impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             dictate: "ctrl+space".into(),
+            online_dictate: None,
             mode: HotkeyMode::Hold,
             hybrid_hold_ms: 300,
             cancel: "esc".into(),
@@ -45,6 +49,65 @@ impl Default for Hotkeys {
             pause: "ctrl+alt+p".into(),
             paste_last: "ctrl+alt+v".into(),
         }
+    }
+}
+
+/// Откуда взялась сохранённая запись: локальную и неизвестную записи никогда не шлём в сеть без явного выбора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOrigin {
+    Local,
+    Online,
+    /// метафайл отсутствует, повреждён или не совпал по SHA-256 с WAV
+    #[serde(other)]
+    Unknown,
+}
+
+/// Режим распознавания: только на компьютере, только онлайн или гибрид
+/// (основная клавиша — на компьютере, отдельная настраиваемая — разовый онлайн).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecognitionMode {
+    Local,
+    #[default]
+    Online,
+    Hybrid,
+}
+
+impl RecognitionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            RecognitionMode::Local => "На компьютере",
+            RecognitionMode::Online => "Онлайн",
+            RecognitionMode::Hybrid => "Гибрид",
+        }
+    }
+
+    pub fn uses_local(self) -> bool {
+        matches!(self, RecognitionMode::Local | RecognitionMode::Hybrid)
+    }
+
+    pub fn uses_online(self) -> bool {
+        matches!(self, RecognitionMode::Online | RecognitionMode::Hybrid)
+    }
+}
+
+/// Локальное распознавание: GigaAM-Dev Q8_0 через transcribe.cpp 0.6.0 Vulkan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalConfig {
+    /// стабильный id видеокарты Vulkan (device_uuid или device_id); None — лучшая доступная карта Vulkan
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// держать модель в видеопамяти между диктовками (по умолчанию включено)
+    pub keep_loaded: bool,
+    /// выгружать модель после простоя в минутах (0 — не выгружать)
+    pub idle_unload_minutes: u32,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self { device: None, keep_loaded: true, idle_unload_minutes: 0 }
     }
 }
 
@@ -235,11 +298,15 @@ impl Default for Sounds {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// На компьютере / Онлайн / Гибрид; в старых файлах отсутствует → Онлайн (сохраняет прежний движок)
+    pub recognition_mode: RecognitionMode,
+    /// онлайн-движок: OpenRouter или ChatGPT по входу Codex
     pub engine: Engine,
     pub hotkeys: Hotkeys,
+    pub local: LocalConfig,
     pub openrouter: OpenRouter,
     pub codex: Codex,
-    /// прокси для обоих движков
+    /// прокси для сети (онлайн-движки и загрузка компонентов)
     pub proxy: Option<ProxyConfig>,
     pub microphone: Microphone,
     pub recording: Recording,
@@ -254,8 +321,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            recognition_mode: RecognitionMode::Online,
             engine: Engine::OpenRouter,
             hotkeys: Hotkeys::default(),
+            local: LocalConfig::default(),
             openrouter: OpenRouter::default(),
             codex: Codex::default(),
             proxy: None,
@@ -273,6 +342,8 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bindings {
     pub dictate: Binding,
+    /// разовый онлайн в режиме «Гибрид»; None — не назначено
+    pub online_dictate: Option<Binding>,
     pub cancel: Binding,
     pub pause: Binding,
     pub paste_last: Binding,
@@ -284,13 +355,27 @@ impl Config {
         let parse = |name: &str, s: &str| {
             Binding::parse(s).map_err(|e| format!("hotkeys.{name} = \"{s}\": {e} → исправь config.json"))
         };
+        self.hotkeys.online_dictate = self
+            .hotkeys
+            .online_dictate
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let online_dictate = match &self.hotkeys.online_dictate {
+            Some(s) => Some(parse("online_dictate", s)?),
+            None => None,
+        };
         let b = Bindings {
             dictate: parse("dictate", &self.hotkeys.dictate)?,
+            online_dictate,
             cancel: parse("cancel", &self.hotkeys.cancel)?,
             pause: parse("pause", &self.hotkeys.pause)?,
             paste_last: parse("paste_last", &self.hotkeys.paste_last)?,
         };
-        let all = [("dictate", b.dictate), ("pause", b.pause), ("paste_last", b.paste_last)];
+        let mut all = vec![("dictate", b.dictate), ("pause", b.pause), ("paste_last", b.paste_last)];
+        if let Some(od) = b.online_dictate {
+            all.push(("online_dictate", od));
+        }
         for (i, (na, ba)) in all.iter().enumerate() {
             for (nb, bb) in all.iter().skip(i + 1) {
                 if ba == bb {
@@ -298,6 +383,8 @@ impl Config {
                 }
             }
         }
+        self.local.device = self.local.device.take().map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+        self.local.idle_unload_minutes = self.local.idle_unload_minutes.min(1440);
         self.recording.max_seconds = self.recording.max_seconds.clamp(5, 1800);
         self.recording.tail_ms = self.recording.tail_ms.min(1000);
         self.microphone.prebuffer_ms = self.microphone.prebuffer_ms.min(2000);
@@ -364,6 +451,26 @@ impl Paths {
     /// запись, которая ещё не распознана: переживает перезапуск
     pub fn pending_file(&self) -> PathBuf {
         self.data_dir.join("pending.wav")
+    }
+    /// происхождение нераспознанной записи (локальная / онлайн): чтобы локальный звук не ушёл в сеть сам
+    pub fn pending_meta_file(&self) -> PathBuf {
+        self.data_dir.join("pending.meta.json")
+    }
+    /// папка локального движка и модели
+    pub fn local_dir(&self) -> PathBuf {
+        self.data_dir.join("local")
+    }
+    /// распакованный transcribe.cpp 0.6.0 Vulkan
+    pub fn local_runtime_dir(&self) -> PathBuf {
+        self.local_dir().join("runtime").join("0.6.0-vulkan")
+    }
+    /// веса GigaAM-Dev Q8_0
+    pub fn local_model_file(&self) -> PathBuf {
+        self.local_dir().join("models").join("GigaAM-Dev-Q8_0.gguf")
+    }
+    /// временная папка загрузок и распаковки
+    pub fn local_tmp_dir(&self) -> PathBuf {
+        self.local_dir().join("tmp")
     }
 }
 
@@ -488,6 +595,48 @@ mod tests {
         assert!(!old.paste.humanize, "старый файл без поля — выключено");
         let on: Config = serde_json::from_str(r#"{"paste": {"humanize": true}}"#).unwrap();
         assert!(on.paste.humanize);
+    }
+
+    #[test]
+    fn upgrade_preserves_online_engine_and_hotkeys() {
+        let legacy = r#"{
+            "engine": "codex",
+            "hotkeys": {
+                "dictate": "ctrl+space",
+                "mode": "hybrid",
+                "hybrid_hold_ms": 350,
+                "cancel": "esc",
+                "pause": "ctrl+alt+p",
+                "paste_last": "ctrl+alt+v"
+            },
+            "paste": { "humanize": true }
+        }"#;
+        let mut c: Config = serde_json::from_str(legacy).unwrap();
+        let b = c.validate().unwrap();
+        assert_eq!(c.recognition_mode, RecognitionMode::Online, "старый конфиг остаётся онлайн");
+        assert_eq!(c.engine, Engine::Codex, "прежний онлайн-движок сохранён");
+        assert_eq!(c.hotkeys.mode, HotkeyMode::Hybrid, "гибридное нажатие сохранено отдельно");
+        assert_eq!(c.hotkeys.online_dictate, None, "новую глобальную клавишу не навязываем");
+        assert_eq!(b.online_dictate, None);
+        assert!(c.local.keep_loaded, "держать модель в памяти по умолчанию");
+        assert_eq!(c.local.idle_unload_minutes, 0);
+        assert!(c.paste.humanize);
+    }
+
+    #[test]
+    fn online_dictate_hotkey_validates_and_checks_conflicts() {
+        let mut c = Config::default();
+        c.hotkeys.online_dictate = Some("ctrl+shift+space".into());
+        let b = c.validate().unwrap();
+        assert_eq!(b.online_dictate, Some(Binding::parse("ctrl+shift+space").unwrap()));
+
+        c.hotkeys.online_dictate = Some("ctrl+space".into());
+        assert!(c.validate().unwrap_err().contains("одно сочетание"));
+
+        c.hotkeys.online_dictate = Some("   ".into());
+        let b = c.validate().unwrap();
+        assert_eq!(c.hotkeys.online_dictate, None);
+        assert_eq!(b.online_dictate, None);
     }
 
     #[test]

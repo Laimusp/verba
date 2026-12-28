@@ -292,7 +292,18 @@ pub struct Renewer {
 }
 
 /// Итог одного обновления: новый токен или слова причины; ждут его все, кто пришёл, пока оно шло.
-type Renewal = tokio::sync::OnceCell<Result<String, String>>;
+/// Само обращение к `app-server` выполняется в отдельной задаче, чтобы отмена диктовки (`JoinHandle::abort`)
+/// не оборвала `AppServer::request` на полпути и не оставила дочерний процесс без таймера простоя (`arm_idle`).
+struct Renewal {
+    done: tokio::sync::OnceCell<Result<String, String>>,
+    notify: tokio::sync::Notify,
+}
+
+impl Renewal {
+    fn new() -> Self {
+        Self { done: tokio::sync::OnceCell::new(), notify: tokio::sync::Notify::new() }
+    }
+}
 
 impl Renewer {
     pub fn new(server: Arc<AppServer>) -> Arc<Self> {
@@ -309,28 +320,49 @@ impl Renewer {
     }
 
     /// Новый токен от Codex (он же уже в auth.json — его пишет Codex). Ошибка — слова причины.
-    pub async fn renew(&self, cmd: ServerCmd) -> Result<String, String> {
-        let cell = {
+    pub async fn renew(self: &Arc<Self>, cmd: ServerCmd) -> Result<String, String> {
+        let (cell, is_owner) = {
             let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-            g.get_or_insert_with(|| Arc::new(Renewal::new())).clone()
+            if let Some(existing) = g.as_ref() {
+                (existing.clone(), false)
+            } else {
+                let fresh = Arc::new(Renewal::new());
+                *g = Some(fresh.clone());
+                (fresh, true)
+            }
         };
-        let r = cell
-            .get_or_init(|| async {
-                self.asked.fetch_add(1, Ordering::SeqCst);
-                let params = serde_json::json!({ "includeToken": true, "refreshToken": true });
-                let v = self.server.request(&cmd, "getAuthStatus", params, RENEW_TIMEOUT).await?;
-                match text(v.get("authToken")) {
-                    Some(t) => Ok(t),
-                    None => Err("Codex не отдал токен: входа ChatGPT у него нет".to_string()),
+        if is_owner {
+            let me = Arc::clone(self);
+            let cell_bg = Arc::clone(&cell);
+            // Отдельная задача переживает abort вызывающей диктовки: AppServer всегда доходит до arm_idle()
+            // и очищает `inflight` по завершении.
+            tokio::spawn(async move {
+                let _ = cell_bg
+                    .done
+                    .get_or_init(|| async {
+                        me.asked.fetch_add(1, Ordering::SeqCst);
+                        let params = serde_json::json!({ "includeToken": true, "refreshToken": true });
+                        let v = me.server.request(&cmd, "getAuthStatus", params, RENEW_TIMEOUT).await?;
+                        match text(v.get("authToken")) {
+                            Some(t) => Ok(t),
+                            None => Err("Codex не отдал токен: входа ChatGPT у него нет".to_string()),
+                        }
+                    })
+                    .await;
+                cell_bg.notify.notify_waiters();
+                let mut g = me.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cell_bg)) {
+                    *g = None;
                 }
-            })
-            .await
-            .clone();
-        let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-        if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-            *g = None;
+            });
         }
-        r
+        loop {
+            let notified = cell.notify.notified();
+            if let Some(res) = cell.done.get() {
+                return res.clone();
+            }
+            notified.await;
+        }
     }
 }
 

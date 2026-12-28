@@ -59,11 +59,43 @@ export struct HotkeyRow {
     label: string,
     capturing: bool,
     warn: string,
+    clearable: bool,
 }
 
 export struct View {
     paused: bool,
     dictate-label: string,
+    // 0 — На компьютере, 1 — Онлайн, 2 — Гибрид
+    recognition-mode: int,
+    mode-summary: string,
+    hybrid-online-dest: string,
+    config-broken-warn: string,
+    pending-visible: bool,
+    pending-id: string,
+    pending-title: string,
+    pending-hint: string,
+    pending-can-local: bool,
+    pending-can-online: bool,
+    pending-online-label: string,
+    local-installed: bool,
+    local-loaded: bool,
+    local-loading: bool,
+    local-checking: bool,
+    local-can-load: bool,
+    local-installing: bool,
+    local-install-percent: int,
+    local-install-detail: string,
+    local-install-can-retry: bool,
+    local-status: Line,
+    local-check-line: Line,
+    local-devices: [string],
+    local-device: int,
+    local-keep-loaded: bool,
+    local-idle-unload-idx: int,
+    online-hotkey-label: string,
+    online-hotkey-set: bool,
+    online-hotkey-capturing: bool,
+    online-hotkey-warn: string,
     codex: bool,
     key-mask: string,
     key-line: Line,
@@ -381,6 +413,28 @@ component Link inherits Text {
     }
 }
 
+component IconCloseBtn inherits Rectangle {
+    callback clicked;
+    width: 32px;
+    height: 32px;
+    border-radius: Theme.radius;
+    background: xa.has-hover ? Theme.control-strong : transparent;
+    animate background { duration: 90ms; }
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+        stroke: xa.has-hover ? Theme.fg : Theme.fg2;
+        stroke-width: 2px;
+    }
+    xa := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component KeyChip inherits Rectangle {
     in property <string> label;
     in property <bool> capturing;
@@ -568,6 +622,7 @@ export component SettingsWindow inherits Window {
     property <int> page: 0;
     property <bool> key-edit;
     property <bool> key-confirm;
+    property <bool> pending-confirm;
     property <string> key-text;
     property <bool> proxy-edit;
     property <string> proxy-text;
@@ -598,8 +653,8 @@ export component SettingsWindow inherits Window {
     icon: root.logo;
     preferred-width: 760px;
     preferred-height: 580px;
-    min-width: 640px;
-    min-height: 460px;
+    min-width: 760px;
+    min-height: 500px;
     background: Theme.bg;
     default-font-family: Theme.font;
     default-font-size: Theme.fs;
@@ -658,18 +713,248 @@ export component SettingsWindow inherits Window {
             }
             Flickable {
                 vertical-stretch: 1;
-                content-height: body.preferred-height + 24px;
+                content-height: max(self.height, body.preferred-height);
                 body := VerticalLayout {
                     width: parent.width;
+                    padding-bottom: 24px;
                     spacing: 12px;
                     alignment: start;
 
                     // ---------- Распознавание ----------
                     if root.page == 0: VerticalLayout {
                         spacing: 12px;
+                        if root.view.config-broken-warn != "": Card {
+                            Status { line: { state: 3, text: root.view.config-broken-warn }; }
+                        }
+
                         Card {
+                            Segmented {
+                                options: ["На компьютере", "Онлайн", "Гибрид"];
+                                selected: root.view.recognition-mode;
+                                select(i) => { root.act("recognition-mode", "\{i}"); }
+                            }
+                            if root.view.recognition-mode != 2: Text {
+                                text: root.view.mode-summary;
+                                color: Theme.fg2;
+                                font-size: Theme.fs-small;
+                                wrap: word-wrap;
+                            }
+                            if root.view.recognition-mode == 2: VerticalLayout {
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: 184px;
+                                        height: 32px;
+                                        border-radius: Theme.radius;
+                                        background: Theme.control;
+                                        Text {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: root.view.dictate-label;
+                                            color: Theme.fg;
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.fs-mono + 1px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        text: "На компьютере · GigaAM-Dev";
+                                        color: Theme.fg2;
+                                        font-size: Theme.fs-small;
+                                        overflow: elide;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    if root.view.online-hotkey-set || root.view.online-hotkey-capturing: KeyChip {
+                                        height: 32px;
+                                        min-width: 184px;
+                                        label: root.view.online-hotkey-label;
+                                        capturing: root.view.online-hotkey-capturing;
+                                        clicked => { root.act(root.view.online-hotkey-capturing ? "capture-cancel" : "capture", "1"); }
+                                    }
+                                    if !root.view.online-hotkey-set && !root.view.online-hotkey-capturing: Btn {
+                                        height: 32px;
+                                        min-width: 184px;
+                                        text: "Назначить";
+                                        clicked => { root.act("capture", "1"); }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        text: root.view.hybrid-online-dest;
+                                        color: Theme.fg2;
+                                        font-size: Theme.fs-small;
+                                        overflow: elide;
+                                    }
+                                    if root.view.online-hotkey-set && !root.view.online-hotkey-capturing: VerticalLayout {
+                                        alignment: center;
+                                        IconCloseBtn {
+                                            clicked => { root.act("online-hotkey-clear", ""); }
+                                        }
+                                    }
+                                }
+                                if root.view.online-hotkey-warn != "": Text {
+                                    text: root.view.online-hotkey-warn;
+                                    color: Theme.err;
+                                    font-size: Theme.fs-small;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Нераспознанная запись: компактный ряд действий без скрытой отправки локального звука наружу
+                        if root.view.pending-visible: Card {
                             Row {
-                                title: "Чем распознавать";
+                                title: root.view.pending-title;
+                                hint: root.view.pending-hint;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Btn {
+                                    primary: root.view.recognition-mode != 1;
+                                    text: "На компьютере";
+                                    enabled: root.view.pending-can-local;
+                                    clicked => {
+                                        root.pending-confirm = false;
+                                        root.act("retry-pending-local", root.view.pending-id);
+                                    }
+                                }
+                                Btn {
+                                    primary: root.view.recognition-mode == 1;
+                                    text: root.view.pending-online-label;
+                                    enabled: root.view.pending-can-online;
+                                    clicked => {
+                                        root.pending-confirm = false;
+                                        root.act("retry-pending-online", root.view.pending-id);
+                                    }
+                                }
+                                Btn {
+                                    text: root.pending-confirm ? "Точно убрать" : "Убрать";
+                                    danger: root.pending-confirm;
+                                    clicked => {
+                                        if (root.pending-confirm) {
+                                            root.pending-confirm = false;
+                                            root.act("discard-pending", root.view.pending-id);
+                                        } else {
+                                            root.pending-confirm = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Локальный движок: показываем только в режимах «На компьютере» и «Гибрид»
+                        if root.view.recognition-mode == 0 || root.view.recognition-mode == 2: Card {
+                            Row {
+                                title: "GigaAM-Dev Q8_0";
+                                hint: "Распознаёт на видеокарте без интернета";
+                            }
+                            if root.view.local-status.state != 0: Status { line: root.view.local-status; }
+                            if root.view.local-installing: VerticalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    height: 8px;
+                                    border-radius: Theme.radius;
+                                    background: Theme.control;
+                                    Rectangle {
+                                        x: 0;
+                                        y: 0;
+                                        height: parent.height;
+                                        width: parent.width * max(0, min(100, root.view.local-install-percent)) / 100;
+                                        border-radius: Theme.radius;
+                                        background: Theme.accent;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        text: root.view.local-install-detail;
+                                        color: Theme.fg2;
+                                        font-size: Theme.fs-small;
+                                        wrap: word-wrap;
+                                    }
+                                    Btn {
+                                        text: "Отмена";
+                                        clicked => { root.act("local-install-cancel", ""); }
+                                    }
+                                }
+                            }
+                            if !root.view.local-installing: HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                if !root.view.local-installed: Btn {
+                                    primary: true;
+                                    text: root.view.local-install-can-retry ? "Скачать снова" : "Скачать";
+                                    clicked => { root.act("local-install", ""); }
+                                }
+                                if root.view.local-installed && !root.view.local-loaded: Btn {
+                                    primary: root.view.local-can-load;
+                                    text: root.view.local-loading ? "Загружается…" : "Загрузить";
+                                    enabled: root.view.local-can-load && !root.view.local-loading;
+                                    clicked => { root.act("local-load", ""); }
+                                }
+                                if root.view.local-installed && root.view.local-loaded: Btn {
+                                    text: "Выгрузить";
+                                    clicked => { root.act("local-unload", ""); }
+                                }
+                                if root.view.local-installed: Btn {
+                                    text: root.view.local-checking ? "Проверяю…" : "Проверить";
+                                    enabled: root.view.local-can-load && !root.view.local-loading && !root.view.local-checking;
+                                    clicked => { root.act("local-check", ""); }
+                                }
+                            }
+                            if root.view.local-check-line.state != 0: Status { line: root.view.local-check-line; }
+                            if root.view.local-installed && !root.view.local-installing && root.view.local-devices.length > 0: Row {
+                                title: "Видеокарта";
+                                VerticalLayout {
+                                    alignment: center;
+                                    Select {
+                                        width: 288px;
+                                        options: root.view.local-devices;
+                                        selected: root.view.local-device;
+                                        select(i) => { root.act("local-device", "\{i}"); }
+                                    }
+                                }
+                            }
+                            if root.view.local-installed && !root.view.local-installing && (root.view.local-can-load || root.view.local-devices.length > 0): Row {
+                                title: "Держать в памяти";
+                                hint: "Следующая диктовка начнётся быстрее";
+                                VerticalLayout {
+                                    alignment: center;
+                                    Toggle {
+                                        on: root.view.local-keep-loaded;
+                                        toggled(v) => { root.act("local-keep-loaded", v ? "1" : "0"); }
+                                    }
+                                }
+                            }
+                            if root.view.local-installed && !root.view.local-installing && (root.view.local-can-load || root.view.local-devices.length > 0) && root.view.local-keep-loaded: Row {
+                                title: "Выгружать через";
+                                VerticalLayout {
+                                    alignment: center;
+                                    Segmented {
+                                        width: 288px;
+                                        options: ["Нет", "5 мин", "15 мин", "30 мин"];
+                                        selected: root.view.local-idle-unload-idx;
+                                        select(i) => { root.act("local-idle-unload", "\{i}"); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Онлайн-движок, его настройки и прокси: только в режимах «Онлайн» и «Гибрид»
+                        if root.view.recognition-mode == 1 || root.view.recognition-mode == 2: Card {
+                            Row {
+                                title: "Онлайн-движок";
                                 hint: root.view.codex ? "По подписке ChatGPT, без ключа" : "По твоему ключу, оплата с его счёта";
                                 VerticalLayout {
                                     alignment: center;
@@ -681,7 +966,7 @@ export component SettingsWindow inherits Window {
                                 }
                             }
                         }
-                        if !root.view.codex: Card {
+                        if (root.view.recognition-mode == 1 || root.view.recognition-mode == 2) && !root.view.codex: Card {
                             if root.view.key-mask != "" && !root.key-edit: Row {
                                 title: "Ключ OpenRouter";
                                 hint: root.view.key-mask;
@@ -743,8 +1028,8 @@ export component SettingsWindow inherits Window {
                             }
                             if root.view.key-line.state != 0: Status { line: root.view.key-line; }
                         }
-                        if !root.view.codex: Card {
-                            Title { text: "Модель"; }
+                        if (root.view.recognition-mode == 1 || root.view.recognition-mode == 2) && !root.view.codex: Card {
+                            Title { text: "Модель OpenRouter"; }
                             VerticalLayout {
                                 spacing: 2px;
                                 for m in root.view.models: ListItem {
@@ -785,7 +1070,7 @@ export component SettingsWindow inherits Window {
                                 }
                             }
                         }
-                        if root.view.codex: Card {
+                        if (root.view.recognition-mode == 1 || root.view.recognition-mode == 2) && root.view.codex: Card {
                             Row {
                                 title: "Вход Codex";
                                 hint: root.view.codex-login.text;
@@ -797,7 +1082,7 @@ export component SettingsWindow inherits Window {
                             }
                             if root.view.codex-line.state != 0: Status { line: root.view.codex-line; }
                         }
-                        Card {
+                        if root.view.recognition-mode == 1 || root.view.recognition-mode == 2: Card {
                             if root.view.proxy != "" && !root.proxy-edit: Row {
                                 title: "Прокси";
                                 hint: root.view.proxy;
@@ -866,10 +1151,19 @@ export component SettingsWindow inherits Window {
                                     hint: h.hint;
                                     VerticalLayout {
                                         alignment: center;
-                                        KeyChip {
-                                            label: h.label;
-                                            capturing: h.capturing;
-                                            clicked => { root.act(h.capturing ? "capture-cancel" : "capture", "\{i}"); }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            if h.clearable && !h.capturing: VerticalLayout {
+                                                alignment: center;
+                                                IconCloseBtn {
+                                                    clicked => { root.act("online-hotkey-clear", ""); }
+                                                }
+                                            }
+                                            KeyChip {
+                                                label: h.label;
+                                                capturing: h.capturing;
+                                                clicked => { root.act(h.capturing ? "capture-cancel" : "capture", "\{i}"); }
+                                            }
                                         }
                                     }
                                 }
@@ -883,11 +1177,11 @@ export component SettingsWindow inherits Window {
                         }
                         Card {
                             Row {
-                                title: "Режим";
-                                hint: ["Пишет, пока сочетание нажато", "Нажал — пишет, нажал ещё — отправил", "Коротко — как «нажал-включил», долго — как «держать»"][root.view.mode];
+                                title: "Нажатие клавиши";
+                                hint: ["Пишет, пока сочетание нажато", "Нажал — пишет, нажал снова — закончил", "Коротко — как «нажал-включил», долго — как «держать»"][root.view.mode];
                             }
                             Segmented {
-                                options: ["Держать", "Нажал — включил", "Гибрид"];
+                                options: ["Держать", "Нажал — включил", "Нажать или держать"];
                                 selected: root.view.mode;
                                 select(i) => { root.act("mode", "\{i}"); }
                             }

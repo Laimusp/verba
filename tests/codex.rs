@@ -572,3 +572,25 @@ async fn hung_send_goes_again_with_the_same_body() {
     assert_eq!(reqs[0].body, reqs[1].body, "повтор — та же запись");
     assert_eq!(f.connections.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn aborting_caller_during_renewal_still_arms_idle_shutdown() {
+    let dir = temp_dir("abort_idle");
+    let fc = fake_codex(&dir, "ok", "tok", 250);
+    let server = AppServer::new(Timeouts { idle: Duration::from_millis(200), ..timeouts() });
+    let renewer = Renewer::new(server.clone());
+    let cmd = ServerCmd::codex(fc.cmd.clone());
+    let r_clone = renewer.clone();
+    let h = tokio::spawn(async move {
+        let _ = r_clone.renew(cmd).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Отменяем диктовку посреди getAuthStatus — app-server обязан дойти до arm_idle() и закрыться сам
+    h.abort();
+    let _ = h.await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.running().await || fc.count("exit") == 0 {
+        assert!(Instant::now() < deadline, "app-server остался висеть после отмены вызывающей задачи");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}

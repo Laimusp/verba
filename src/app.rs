@@ -19,9 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWind
 
 use crate::audio::recorder::{self, AudioCmd};
 use crate::autostart;
-use crate::config::{self, Config, Paths};
+use crate::config::{self, Config, Paths, RecognitionMode};
 use crate::controller::{Channels, Controller, Parts};
 use crate::hotkey::hook::{self, HookThread, MATCHER};
+use crate::local::{InstallSources, LocalService};
 use crate::net::service::NetService;
 use crate::net::Route;
 use crate::overlay::Overlay;
@@ -172,7 +173,7 @@ pub fn run(tray_only: bool) -> i32 {
             (c, b, config::modified(&paths.config_file()))
         }
     };
-    MATCHER.set_bindings(&bindings);
+    MATCHER.set_bindings(&bindings, cfg.recognition_mode == RecognitionMode::Hybrid);
 
     let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
     settings::init(ui_tx.clone());
@@ -184,6 +185,7 @@ pub fn run(tray_only: bool) -> i32 {
             return 1;
         }
     };
+    let config_broken = startup_error.is_some();
     if let Some(e) = startup_error {
         ui.notify(e);
     }
@@ -218,6 +220,14 @@ pub fn run(tray_only: bool) -> i32 {
             return 1;
         }
     };
+    let (local_ev_tx, local_rx) = crossbeam_channel::unbounded();
+    let local = match LocalService::spawn(paths.clone(), InstallSources::default(), local_ev_tx) {
+        Ok(l) => l,
+        Err(e) => {
+            error!("поток локального распознавания: {e}");
+            return 1;
+        }
+    };
     let (paste_tx, paste_rx) = crossbeam_channel::unbounded();
     let (target_tx, target_rx) = crossbeam_channel::unbounded();
     let targets = match TargetService::spawn(target_tx) {
@@ -236,17 +246,44 @@ pub fn run(tray_only: bool) -> i32 {
         }
     };
     info!(
-        "хоткеи: диктовка {} ({:?}), пауза {}, вставить последнее {}, отмена {}",
+        "режим: {}; хоткеи: диктовка {} ({:?}), разовый онлайн {}, пауза {}, вставить последнее {}, отмена {}",
+        cfg.recognition_mode.label(),
         bindings.dictate.label(),
         cfg.hotkeys.mode,
+        bindings.online_dictate.map(|b| b.label()).unwrap_or_else(|| "нет".into()),
         bindings.pause.label(),
         bindings.paste_last.label(),
         bindings.cancel.label()
     );
 
-    let parts = Parts { paths, cfg, bindings, cfg_modified, ui, net, audio, hook, paste_tx, targets, overlay, ui_tx, epoch };
-    let channels =
-        Channels { hook: hook_rx, audio: audio_rx, net: net_rx, ui: ui_rx, paste: paste_rx, target: target_rx, capture: capture_rx };
+    let parts = Parts {
+        paths,
+        cfg,
+        bindings,
+        cfg_modified,
+        config_broken,
+        ui,
+        net,
+        local,
+        audio,
+        hook,
+        paste_tx,
+        paste_override: None,
+        targets: Some(targets),
+        overlay,
+        ui_tx,
+        epoch,
+    };
+    let channels = Channels {
+        hook: hook_rx,
+        audio: audio_rx,
+        net: net_rx,
+        local: local_rx,
+        ui: ui_rx,
+        paste: paste_rx,
+        target: target_rx,
+        capture: capture_rx,
+    };
     let spawned = std::thread::Builder::new().name("verba-control".into()).spawn(move || {
         Controller::new(parts).run(channels);
     });

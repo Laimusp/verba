@@ -12,6 +12,7 @@ pub mod controller;
 pub mod hotkey;
 pub mod humanize;
 pub mod icons;
+pub mod local;
 pub mod net;
 pub mod overlay;
 pub mod paste;

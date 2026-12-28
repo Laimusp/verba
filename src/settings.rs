@@ -4,7 +4,7 @@
 //!
 //! Данные идут в одну сторону: контроллер собирает `ViewData` и шлёт `push(Msg::View)` из своего
 //! потока → окно перерисовывается целиком. Действия окна → `UiEvent::Settings(Cmd)` → контроллер.
-//! Поток UI не ждёт ни сети, ни диска, ни Credential Manager (CLAUDE.md §2): всё это — у контроллера.
+//! Поток UI не ждёт ни сети, ни диска, ни GPU, ни Credential Manager (CLAUDE.md §2).
 
 mod ui {
     slint::include_modules!();
@@ -16,13 +16,22 @@ use std::rc::Rc;
 use crossbeam_channel::Sender;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::config::{Engine, HotkeyMode};
+use crate::config::{Engine, HotkeyMode, RecognitionMode};
 use crate::hotkey::hook::HotkeyId;
 use crate::overlay::Position;
 use crate::tray::UiEvent;
 
 /// Порядок строк хоткеев в окне.
-pub const HOTKEY_ROWS: [HotkeyId; 4] = [HotkeyId::Dictate, HotkeyId::Pause, HotkeyId::PasteLast, HotkeyId::Cancel];
+pub const HOTKEY_ROWS: [HotkeyId; 5] = [
+    HotkeyId::Dictate,
+    HotkeyId::OnlineDictate,
+    HotkeyId::Pause,
+    HotkeyId::PasteLast,
+    HotkeyId::Cancel,
+];
+
+/// Варианты выгрузки локальной модели по простою (минуты; 0 — не выгружать).
+pub const IDLE_UNLOAD_MINUTES: [u32; 4] = [0, 5, 15, 30];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LineState {
@@ -69,6 +78,7 @@ pub struct HotkeyItem {
     pub label: String,
     pub capturing: bool,
     pub warn: String,
+    pub clearable: bool,
 }
 
 /// Всё, что показывает окно. Собирает контроллер; `Send` — уходит в поток UI.
@@ -76,6 +86,36 @@ pub struct HotkeyItem {
 pub struct ViewData {
     pub paused: bool,
     pub dictate_label: String,
+    pub recognition_mode: RecognitionMode,
+    pub mode_summary: String,
+    pub hybrid_online_dest: String,
+    pub config_broken_warn: String,
+    pub pending_visible: bool,
+    pub pending_id: u64,
+    pub pending_title: String,
+    pub pending_hint: String,
+    pub pending_can_local: bool,
+    pub pending_can_online: bool,
+    pub pending_online_label: String,
+    pub local_installed: bool,
+    pub local_loaded: bool,
+    pub local_loading: bool,
+    pub local_checking: bool,
+    pub local_can_load: bool,
+    pub local_installing: bool,
+    pub local_install_percent: u8,
+    pub local_install_detail: String,
+    pub local_install_can_retry: bool,
+    pub local_status: Line,
+    pub local_check_line: Line,
+    pub local_devices: Vec<String>,
+    pub local_device: usize,
+    pub local_keep_loaded: bool,
+    pub local_idle_unload_idx: usize,
+    pub online_hotkey_label: String,
+    pub online_hotkey_set: bool,
+    pub online_hotkey_capturing: bool,
+    pub online_hotkey_warn: String,
     pub codex: bool,
     /// «sk-or-v1-…abcd»; пусто — ключа нет
     pub key_mask: String,
@@ -140,7 +180,20 @@ pub enum Flag {
 pub enum Cmd {
     Opened,
     Closed,
+    RecognitionMode(RecognitionMode),
     Engine(Engine),
+    LocalInstall,
+    LocalInstallCancel,
+    LocalLoad,
+    LocalUnload,
+    LocalCheck,
+    LocalDevice(usize),
+    LocalKeepLoaded(bool),
+    LocalIdleUnload(u32),
+    OnlineHotkeyClear,
+    RetryPendingLocal(u64),
+    RetryPendingOnline(u64),
+    DiscardPending(u64),
     KeySave(String),
     KeyCheck,
     KeyRemove,
@@ -178,7 +231,28 @@ pub fn parse_act(name: &str, arg: &str) -> Option<Cmd> {
     let num = || arg.trim().parse::<i64>().ok();
     let text = || arg.trim().to_string();
     Some(match name {
+        "recognition-mode" => Cmd::RecognitionMode(match arg.trim() {
+            "0" | "local" => RecognitionMode::Local,
+            "1" | "online" => RecognitionMode::Online,
+            "2" | "hybrid" => RecognitionMode::Hybrid,
+            _ => return None,
+        }),
         "engine" => Cmd::Engine(if arg == "codex" { Engine::Codex } else { Engine::OpenRouter }),
+        "local-install" => Cmd::LocalInstall,
+        "local-install-cancel" => Cmd::LocalInstallCancel,
+        "local-load" => Cmd::LocalLoad,
+        "local-unload" => Cmd::LocalUnload,
+        "local-check" => Cmd::LocalCheck,
+        "local-device" => Cmd::LocalDevice(usize::try_from(num()?).ok()?),
+        "local-keep-loaded" => Cmd::LocalKeepLoaded(arg == "1"),
+        "local-idle-unload" => {
+            let idx = usize::try_from(num()?).ok()?;
+            Cmd::LocalIdleUnload(*IDLE_UNLOAD_MINUTES.get(idx)?)
+        }
+        "online-hotkey-clear" => Cmd::OnlineHotkeyClear,
+        "retry-pending-local" => Cmd::RetryPendingLocal(arg.trim().parse::<u64>().unwrap_or(0)),
+        "retry-pending-online" => Cmd::RetryPendingOnline(arg.trim().parse::<u64>().unwrap_or(0)),
+        "discard-pending" => Cmd::DiscardPending(arg.trim().parse::<u64>().unwrap_or(0)),
         "key-save" if !arg.trim().is_empty() => Cmd::KeySave(text()),
         "key-check" => Cmd::KeyCheck,
         "key-remove" => Cmd::KeyRemove,
@@ -372,8 +446,6 @@ fn hwnd_of(win: &ui::SettingsWindow) -> Option<isize> {
 }
 
 /// Окно вперёд и знак Verba в заголовке. Окно ещё не создано — повтор через 20 мс (до 25 раз).
-/// Вперёд — в отдельном потоке: приём с пустым вводом мыши ждёт до ~180 мс
-/// (`target::win::bring_to_front`); открытое из трея или вторым запуском окно иначе встанет под текущим.
 fn to_front(win: &ui::SettingsWindow) {
     fn attempt(weak: slint::Weak<ui::SettingsWindow>, left: u32) {
         let Some(win) = weak.upgrade() else { return };
@@ -406,8 +478,14 @@ fn set_icon(hwnd: isize) {
         let Ok(module) = GetModuleHandleW(None) else { return };
         for (which, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
             let size = GetSystemMetrics(metric);
-            // LR_SHARED: иконку держит система, освобождать её не нужно
-            if let Ok(icon) = LoadImageW(Some(module.into()), PCWSTR(std::ptr::without_provenance::<u16>(1)) /* MAKEINTRESOURCE(1): номер, не адрес */, IMAGE_ICON, size, size, LR_SHARED) {
+            if let Ok(icon) = LoadImageW(
+                Some(module.into()),
+                PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_SHARED,
+            ) {
                 SendMessageW(HWND(hwnd as *mut _), WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
             }
         }
@@ -476,8 +554,14 @@ fn fill(w: &ui::SettingsWindow, v: &ViewData) {
             label: h.label.as_str().into(),
             capturing: h.capturing,
             warn: h.warn.as_str().into(),
+            clearable: h.clearable,
         })
         .collect();
+    let rec_mode = match v.recognition_mode {
+        RecognitionMode::Local => 0,
+        RecognitionMode::Online => 1,
+        RecognitionMode::Hybrid => 2,
+    };
     let mode = match v.mode {
         HotkeyMode::Hold => 0,
         HotkeyMode::Toggle => 1,
@@ -491,6 +575,36 @@ fn fill(w: &ui::SettingsWindow, v: &ViewData) {
     w.set_view(ui::View {
         paused: v.paused,
         dictate_label: v.dictate_label.as_str().into(),
+        recognition_mode: rec_mode,
+        mode_summary: v.mode_summary.as_str().into(),
+        hybrid_online_dest: v.hybrid_online_dest.as_str().into(),
+        config_broken_warn: v.config_broken_warn.as_str().into(),
+        pending_visible: v.pending_visible,
+        pending_id: v.pending_id.to_string().into(),
+        pending_title: v.pending_title.as_str().into(),
+        pending_hint: v.pending_hint.as_str().into(),
+        pending_can_local: v.pending_can_local,
+        pending_can_online: v.pending_can_online,
+        pending_online_label: v.pending_online_label.as_str().into(),
+        local_installed: v.local_installed,
+        local_loaded: v.local_loaded,
+        local_loading: v.local_loading,
+        local_checking: v.local_checking,
+        local_can_load: v.local_can_load,
+        local_installing: v.local_installing,
+        local_install_percent: i32::from(v.local_install_percent.min(100)),
+        local_install_detail: v.local_install_detail.as_str().into(),
+        local_install_can_retry: v.local_install_can_retry,
+        local_status: line(&v.local_status),
+        local_check_line: line(&v.local_check_line),
+        local_devices: strings(&v.local_devices),
+        local_device: v.local_device.min(i32::MAX as usize) as i32,
+        local_keep_loaded: v.local_keep_loaded,
+        local_idle_unload_idx: v.local_idle_unload_idx.min(3) as i32,
+        online_hotkey_label: v.online_hotkey_label.as_str().into(),
+        online_hotkey_set: v.online_hotkey_set,
+        online_hotkey_capturing: v.online_hotkey_capturing,
+        online_hotkey_warn: v.online_hotkey_warn.as_str().into(),
         codex: v.codex,
         key_mask: v.key_mask.as_str().into(),
         key_line: line(&v.key_line),
@@ -531,10 +645,22 @@ mod tests {
 
     #[test]
     fn acts_parse() {
+        assert_eq!(parse_act("recognition-mode", "0"), Some(Cmd::RecognitionMode(RecognitionMode::Local)));
+        assert_eq!(parse_act("recognition-mode", "1"), Some(Cmd::RecognitionMode(RecognitionMode::Online)));
+        assert_eq!(parse_act("recognition-mode", "2"), Some(Cmd::RecognitionMode(RecognitionMode::Hybrid)));
+        assert_eq!(parse_act("local-install", ""), Some(Cmd::LocalInstall));
+        assert_eq!(parse_act("local-install-cancel", ""), Some(Cmd::LocalInstallCancel));
+        assert_eq!(parse_act("local-unload", ""), Some(Cmd::LocalUnload));
+        assert_eq!(parse_act("local-check", ""), Some(Cmd::LocalCheck));
+        assert_eq!(parse_act("local-idle-unload", "2"), Some(Cmd::LocalIdleUnload(15)));
+        assert_eq!(parse_act("retry-pending-online", "42"), Some(Cmd::RetryPendingOnline(42)));
+        assert_eq!(parse_act("retry-pending-local", "7"), Some(Cmd::RetryPendingLocal(7)));
+        assert_eq!(parse_act("discard-pending", "9"), Some(Cmd::DiscardPending(9)));
         assert_eq!(parse_act("engine", "codex"), Some(Cmd::Engine(Engine::Codex)));
         assert_eq!(parse_act("key-save", "  sk-or-v1-abc  "), Some(Cmd::KeySave("sk-or-v1-abc".into())));
         assert_eq!(parse_act("key-save", "   "), None, "пустой ключ не уходит");
-        assert_eq!(parse_act("capture", "1"), Some(Cmd::Capture(HotkeyId::Pause)));
+        assert_eq!(parse_act("capture", "1"), Some(Cmd::Capture(HotkeyId::OnlineDictate)));
+        assert_eq!(parse_act("capture", "2"), Some(Cmd::Capture(HotkeyId::Pause)));
         assert_eq!(parse_act("capture", "9"), None);
         assert_eq!(parse_act("mode", "2"), Some(Cmd::Mode(HotkeyMode::Hybrid)));
         assert_eq!(parse_act("hold-ms", "50"), Some(Cmd::HoldMs(100)), "порог не ниже 100 мс");
@@ -550,7 +676,6 @@ mod tests {
 
     #[test]
     fn key_mask_keeps_prefix_and_tail() {
-        // ключ собирается в тесте: строка вида настоящего ключа в коде — повод для проверки выгрузки
         let fake = format!("{}{}", "sk-or-v1-", "x".repeat(28) + "cdef");
         assert_eq!(mask_key(&fake), "sk-or-v1-…cdef");
         assert_eq!(mask_key("abcdefghijklmnopqrstuvwxyz"), "abc…wxyz");

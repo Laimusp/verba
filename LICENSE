@@ -26,3 +26,11 @@ Parts of src/paste.rs (clipboard paste with restore) are ported from Handy
 (https://github.com/cjpais/Handy), distributed under the MIT License:
 
 Copyright (c) 2025 CJ Pais
+
+---
+
+Optional local speech recognition downloads on demand (not bundled in this repository):
+- transcribe.cpp 0.6.0 native Vulkan runtime (https://github.com/handy-computer/transcribe.cpp) — MIT License
+  (bundles MIT licenses for transcribe.cpp, ggml, miniz, and silero_vad in the runtime directory)
+- GigaAM-Dev Q8_0 GGUF (https://huggingface.co/alesha-pro/GigaAM-Dev-GGUF) — MIT License
+  (fine-tune of ai-sage/GigaAM-v4 and handy-computer/gigaam-v4-e2e-rnnt-gguf, MIT License)

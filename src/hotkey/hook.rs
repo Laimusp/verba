@@ -12,7 +12,7 @@
 //! а цикл Slint (winit) при старте регистрирует свой Raw Input — его заменяем своим (`raw_input(true)`).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -43,9 +43,17 @@ pub enum HotkeyId {
     Cancel = 1,
     Pause = 2,
     PasteLast = 3,
+    /// разовый онлайн в режиме «Гибрид» (активен, только когда задан и выбран «Гибрид»)
+    OnlineDictate = 4,
 }
 
-const IDS: [HotkeyId; 4] = [HotkeyId::Pause, HotkeyId::Dictate, HotkeyId::PasteLast, HotkeyId::Cancel];
+const IDS: [HotkeyId; 5] = [
+    HotkeyId::Pause,
+    HotkeyId::Dictate,
+    HotkeyId::OnlineDictate,
+    HotkeyId::PasteLast,
+    HotkeyId::Cancel,
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct HookEvent {
@@ -62,14 +70,20 @@ pub const SWALLOWED_MARK: usize = 0x5645_5243; // «VERC»
 
 /// Состояние сопоставления сочетаний — только атомики: его читает обработчик хука.
 pub struct Matcher {
-    bindings: [AtomicU32; 4],
+    bindings: [AtomicU32; 5],
     /// нажатие клавиши сочетания проглочено → её отпускание тоже глотаем
-    held: [AtomicBool; 4],
+    held: [AtomicBool; 5],
     /// основное сочетание «логически нажато»: отпускание ещё не отправлено
     dictate_down: AtomicBool,
+    /// сочетание разового онлайна «логически нажато»
+    online_dictate_down: AtomicBool,
     paused: AtomicBool,
     /// Esc перехватывается только во время записи и распознавания
     cancel_armed: AtomicBool,
+    /// номер активной диктовки (0 — нет): хук атомарно помечает его отменённым при Esc
+    active_op: AtomicU64,
+    /// последний id, отменённый Esc прямо в обработчике хука (побеждает гонку с готовым ответом)
+    cancelled_op: AtomicU64,
 }
 
 impl Default for Matcher {
@@ -81,19 +95,47 @@ impl Default for Matcher {
 impl Matcher {
     pub const fn new() -> Self {
         Self {
-            bindings: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
-            held: [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)],
+            bindings: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            held: [
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+            ],
             dictate_down: AtomicBool::new(false),
+            online_dictate_down: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             cancel_armed: AtomicBool::new(false),
+            active_op: AtomicU64::new(0),
+            cancelled_op: AtomicU64::new(0),
         }
     }
 
-    pub fn set_bindings(&self, b: &Bindings) {
+    /// `online_active`: перехватывать ли клавишу разового онлайна (только в режиме «Гибрид»).
+    pub fn set_bindings(&self, b: &Bindings, online_active: bool) {
+        self.set_bindings_preserving(b, online_active, None);
+    }
+
+    /// Обновить сочетания, не сбрасывая `OnlineDictate`, пока им идёт активная запись
+    /// (`keep_online`: активное сочетание, чтобы отпускание или повторное нажатие дошло до контроллера).
+    pub fn set_bindings_preserving(&self, b: &Bindings, online_active: bool, keep_online: Option<Binding>) {
         self.bindings[HotkeyId::Dictate as usize].store(b.dictate.pack(), Relaxed);
         self.bindings[HotkeyId::Cancel as usize].store(b.cancel.pack(), Relaxed);
         self.bindings[HotkeyId::Pause as usize].store(b.pause.pack(), Relaxed);
         self.bindings[HotkeyId::PasteLast as usize].store(b.paste_last.pack(), Relaxed);
+        let online_packed = if let Some(active_b) = keep_online {
+            active_b.pack()
+        } else if online_active {
+            b.online_dictate.map(Binding::pack).unwrap_or(0)
+        } else {
+            0
+        };
+        self.bindings[HotkeyId::OnlineDictate as usize].store(online_packed, Relaxed);
+        if online_packed == 0 {
+            self.held[HotkeyId::OnlineDictate as usize].store(false, Relaxed);
+            self.online_dictate_down.store(false, Relaxed);
+        }
     }
 
     pub fn binding(&self, id: HotkeyId) -> Option<Binding> {
@@ -109,6 +151,19 @@ impl Matcher {
     pub fn set_cancel_armed(&self, v: bool) {
         self.cancel_armed.store(v, Relaxed);
     }
+    /// Пометить текущую активную операцию (0 — ничего не активно).
+    pub fn set_active_op(&self, id: u64) {
+        self.active_op.store(id, Release);
+        self.cancel_armed.store(id != 0, Release);
+    }
+    /// Была ли операция `id` отменена нажатием Esc прямо в хуке.
+    pub fn is_op_cancelled(&self, id: u64) -> bool {
+        id != 0 && self.cancelled_op.load(Acquire) == id
+    }
+    /// Сбросить отметку отмены (тесты).
+    pub fn clear_cancelled_op(&self) {
+        self.cancelled_op.store(0, Release);
+    }
 
     /// Забыть удержание: отпускание потерялось (экран блокировки, сон). Иначе следующее нажатие
     /// приняли бы за автоповтор и проглотили молча.
@@ -117,6 +172,7 @@ impl Matcher {
             h.store(false, Relaxed);
         }
         self.dictate_down.store(false, Relaxed);
+        self.online_dictate_down.store(false, Relaxed);
     }
 
     /// Решение по одной клавише: глотать ли её и какое событие отправить.
@@ -129,7 +185,9 @@ impl Matcher {
                 let Some(b) = self.binding(id) else { continue };
                 if b.vk == vk && self.held[id as usize].swap(false, Relaxed) {
                     swallow = true;
-                    if id == HotkeyId::Dictate && self.dictate_down.swap(false, Relaxed) {
+                    let released = (id == HotkeyId::Dictate && self.dictate_down.swap(false, Relaxed))
+                        || (id == HotkeyId::OnlineDictate && self.online_dictate_down.swap(false, Relaxed));
+                    if released {
                         event = Some((id, false));
                     }
                 }
@@ -138,9 +196,16 @@ impl Matcher {
                 return (true, event);
             }
             // модификатор отпущен раньше клавиши (Ctrl раньше Space) — запись не должна висеть
-            if let (Some(bit), Some(b)) = (modifier_bit(vk), self.binding(HotkeyId::Dictate)) {
-                if b.mods & bit != 0 && self.dictate_down.swap(false, Relaxed) {
-                    return (false, Some((HotkeyId::Dictate, false)));
+            if let Some(bit) = modifier_bit(vk) {
+                if let Some(b) = self.binding(HotkeyId::Dictate) {
+                    if b.mods & bit != 0 && self.dictate_down.swap(false, Relaxed) {
+                        return (false, Some((HotkeyId::Dictate, false)));
+                    }
+                }
+                if let Some(b) = self.binding(HotkeyId::OnlineDictate) {
+                    if b.mods & bit != 0 && self.online_dictate_down.swap(false, Relaxed) {
+                        return (false, Some((HotkeyId::OnlineDictate, false)));
+                    }
                 }
             }
             return (false, None);
@@ -160,9 +225,13 @@ impl Matcher {
                 continue;
             }
             if id == HotkeyId::Cancel {
-                // отмена — при любых модификаторах (Esc при зажатом Ctrl+Space), но только во время записи
-                if !self.cancel_armed.load(Relaxed) {
+                // отмена — при любых модификаторах (Esc при зажатом Ctrl+Space), но только во время записи/распознавания
+                if !self.cancel_armed.load(Acquire) {
                     continue;
+                }
+                let op = self.active_op.load(Acquire);
+                if op != 0 {
+                    self.cancelled_op.store(op, Release);
                 }
             } else if mods(vk) != b.mods {
                 continue;
@@ -170,6 +239,8 @@ impl Matcher {
             self.held[id as usize].store(true, Relaxed);
             if id == HotkeyId::Dictate {
                 self.dictate_down.store(true, Relaxed);
+            } else if id == HotkeyId::OnlineDictate {
+                self.online_dictate_down.store(true, Relaxed);
             }
             return (true, Some((id, true)));
         }
@@ -203,8 +274,9 @@ pub fn capturing() -> bool {
     CAPTURING.load(Relaxed)
 }
 
-/// Окно на переднем плане — наше (окно настроек): только тогда клавиша идёт в захват.
-fn foreground_is_ours() -> bool {
+/// Окно на переднем плане — наше (окно настроек): только тогда клавиша идёт в захват,
+/// а повтор из настроек не должен отправлять Ctrl+V в собственное окно Verba.
+pub fn foreground_is_ours() -> bool {
     let mut pid = 0u32;
     unsafe {
         let fg = GetForegroundWindow();
@@ -213,7 +285,9 @@ fn foreground_is_ours() -> bool {
         }
         GetWindowThreadProcessId(fg, Some(&mut pid));
     }
-    pid != 0 && pid == OWN_PID.load(Relaxed)
+    let own = OWN_PID.load(Relaxed);
+    let my_pid = if own != 0 { own } else { unsafe { GetCurrentProcessId() } };
+    pid != 0 && pid == my_pid
 }
 
 /// Захват: true — клавишу глотаем. Модификаторы проходят — по ним система знает, что нажато.
@@ -274,14 +348,19 @@ pub fn last_key_tick() -> u32 {
     }
 }
 
-/// Хотя бы один модификатор основного сочетания уже отпущен (сторож удержания).
+/// Хотя бы один модификатор сочетания `b` уже отпущен (сторож удержания).
 /// Сочетание без модификаторов так не проверить — его клавишу хук глотает, система её не видит.
-pub fn dictate_mods_released() -> bool {
-    let Some(b) = MATCHER.binding(HotkeyId::Dictate) else { return false };
+pub fn binding_mods_released(b: Binding) -> bool {
     if b.mods == 0 {
         return false;
     }
     current_mods(b.vk) & b.mods != b.mods
+}
+
+/// Хотя бы один модификатор активного сочетания диктовки уже отпущен (сторож удержания).
+pub fn dictate_mods_released(id: HotkeyId) -> bool {
+    let Some(b) = MATCHER.binding(id) else { return false };
+    binding_mods_released(b)
 }
 
 /// Маска меню: после проглоченного сочетания с Alt или Win отпускание Alt открыло бы меню окна,
@@ -418,6 +497,11 @@ pub struct HookThread {
 }
 
 impl HookThread {
+    /// Заглушка для интеграционных тестов контроллера без потока Win32-хука.
+    pub fn dummy() -> HookThread {
+        HookThread { thread_id: 0 }
+    }
+
     pub fn spawn(tx: Sender<HookEvent>) -> Result<HookThread, String> {
         let _ = TX.set(tx);
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<u32, String>>(1);
@@ -431,16 +515,20 @@ impl HookThread {
 
     /// Переустановить хук (после разблокировки экрана, сна).
     pub fn reinstall(&self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_REINSTALL, WPARAM(0), LPARAM(0));
+        if self.thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_REINSTALL, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
     /// Raw Input сторожа: включить (старт цикла Slint, окно настроек закрыто) или снять (окно
     /// настроек открыто — иначе, пока оно впереди, Windows не зовёт хук).
     pub fn raw_input(&self, on: bool) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_RAW_INPUT, WPARAM(usize::from(on)), LPARAM(0));
+        if self.thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_RAW_INPUT, WPARAM(usize::from(on)), LPARAM(0));
+            }
         }
     }
 }
@@ -506,8 +594,33 @@ mod tests {
     fn matcher() -> Matcher {
         let m = Matcher::new();
         let mut c = crate::config::Config::default();
-        m.set_bindings(&c.validate().unwrap());
+        m.set_bindings(&c.validate().unwrap(), false);
         m
+    }
+
+    #[test]
+    fn online_dictate_is_only_intercepted_when_hybrid_and_assigned() {
+        let m = Matcher::new();
+        let mut c = crate::config::Config::default();
+        c.hotkeys.online_dictate = Some("ctrl+shift+space".into());
+        let b = c.validate().unwrap();
+        // Вне гибрида клавиша не перехватывается
+        m.set_bindings(&b, false);
+        assert_eq!(m.on_key(SPACE, true, |_| MOD_CTRL | MOD_SHIFT), (false, None));
+        // В гибриде — перехватывается и отпускается
+        m.set_bindings(&b, true);
+        assert_eq!(
+            m.on_key(SPACE, true, |_| MOD_CTRL | MOD_SHIFT),
+            (true, Some((HotkeyId::OnlineDictate, true)))
+        );
+        assert_eq!(
+            m.on_key(SPACE, false, |_| MOD_CTRL | MOD_SHIFT),
+            (true, Some((HotkeyId::OnlineDictate, false)))
+        );
+        // Отпускание модификатора раньше клавиши
+        m.on_key(SPACE, true, |_| MOD_CTRL | MOD_SHIFT);
+        assert_eq!(m.on_key(CTRL, false, |_| MOD_SHIFT), (false, Some((HotkeyId::OnlineDictate, false))));
+        assert_eq!(m.on_key(SPACE, false, |_| MOD_SHIFT), (true, None));
     }
 
     const SPACE: u16 = 0x20;

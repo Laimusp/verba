@@ -1,21 +1,22 @@
 //! Окно настроек со стороны контроллера: действия окна → настройки (сразу в дело и в config.json),
-//! состояние окна → `ViewData`. Долгое (сеть, список микрофонов, планировщик задач, окно UAC) идёт
-//! в сетевом потоке или в короткоживущем рабочем потоке; итог возвращается событием `Worker`.
+//! состояние окна → `ViewData`. Долгое (сеть, GPU, установка модели, список микрофонов, планировщик)
+//! идёт в рабочих потоках; итог возвращается каналами.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::Controller;
+use super::{ActiveBackend, Controller};
 use crate::autostart;
-use crate::config::{Engine, HotkeyMode, ProxyConfig, ProxyKind};
+use crate::config::{AudioOrigin, Engine, HotkeyMode, ProxyConfig, ProxyKind, RecognitionMode};
 use crate::hotkey::binding::{Binding, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 use crate::hotkey::hook::{self, HotkeyId, MATCHER};
+use crate::local::{InstallSources, InstallState, LocalCheckReport, LocalCmd, RuntimeState};
 use crate::net::codex::{self, Login};
 use crate::net::proxy::{self, ParsedProxy};
 use crate::net::service::NetCmd;
 use crate::net::Model;
 use crate::secrets;
-use crate::settings::{self, Cmd, Flag, HotkeyItem, Line, ModelItem, Msg, ViewData, HOTKEY_ROWS};
+use crate::settings::{self, Cmd, Flag, HotkeyItem, Line, ModelItem, Msg, ViewData, HOTKEY_ROWS, IDLE_UNLOAD_MINUTES};
 use crate::tray::UiEvent;
 use crate::{info, warn};
 
@@ -53,8 +54,9 @@ pub struct Prefs {
     proxy_unsaved: bool,
     codex_login: Line,
     codex_line: Line,
+    pub(super) local_check_line: Line,
     capture: Option<(HotkeyId, Instant)>,
-    hotkey_warn: [String; 4],
+    hotkey_warn: [String; 5],
     devices: Option<Vec<String>>,
     autostart: bool,
     autostart_busy: bool,
@@ -66,19 +68,23 @@ fn row_index(id: HotkeyId) -> usize {
     HOTKEY_ROWS.iter().position(|r| *r == id).unwrap_or(0)
 }
 
-fn hotkey_title(id: HotkeyId, mode: HotkeyMode) -> (&'static str, &'static str) {
+fn hotkey_title(id: HotkeyId, mode: HotkeyMode, rec_mode: RecognitionMode) -> (&'static str, &'static str) {
     match id {
         HotkeyId::Dictate => (
             "Говорить",
-            match mode {
-                HotkeyMode::Hold => "Держи и говори",
-                HotkeyMode::Toggle => "Нажми, говори, нажми ещё раз",
-                HotkeyMode::Hybrid => "Держи или нажми",
+            match (rec_mode, mode) {
+                (RecognitionMode::Hybrid, HotkeyMode::Hold) => "Локально · держи и говори",
+                (RecognitionMode::Hybrid, HotkeyMode::Toggle) => "Локально · нажми, говори, нажми ещё раз",
+                (RecognitionMode::Hybrid, HotkeyMode::Hybrid) => "Локально · держи или нажми",
+                (_, HotkeyMode::Hold) => "Держи и говори",
+                (_, HotkeyMode::Toggle) => "Нажми, говори, нажми ещё раз",
+                (_, HotkeyMode::Hybrid) => "Держи или нажми",
             },
         ),
-        HotkeyId::Pause => ("Пауза", "Хоткей уходит в приложения нетронутым"),
-        HotkeyId::PasteLast => ("Вставить последнее", "Не распозналось — отправит запись снова"),
-        HotkeyId::Cancel => ("Отмена", "Только во время записи"),
+        HotkeyId::OnlineDictate => ("Разовый онлайн", "Только в режиме «Гибрид»"),
+        HotkeyId::Pause => ("Пауза", "Хоткеи диктовки уходят в приложения"),
+        HotkeyId::PasteLast => ("Вставить последнее", "Не распозналось — повторит тем же путём"),
+        HotkeyId::Cancel => ("Отмена", "Во время записи и распознавания"),
     }
 }
 
@@ -173,6 +179,10 @@ fn sec(ms: u64) -> String {
     super::sec(ms)
 }
 
+fn mb(bytes: u64) -> String {
+    format!("{:.0}", bytes as f64 / (1024.0 * 1024.0))
+}
+
 fn spawn_worker(tx: crossbeam_channel::Sender<UiEvent>, name: &str, f: impl FnOnce() -> Worker + Send + 'static) {
     let _ = std::thread::Builder::new().name(format!("verba-{name}")).spawn(move || {
         let _ = tx.send(UiEvent::Worker(f()));
@@ -190,7 +200,7 @@ fn list_devices() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Открыть адрес в браузере по умолчанию. В своём потоке: ShellExecute бывает медленным.
+/// Открыть адрес в браузере по умолчанию.
 fn open_url(url: String) {
     let _ = std::thread::Builder::new().name("verba-open".into()).spawn(move || {
         use windows::core::{w, PCWSTR};
@@ -203,8 +213,7 @@ fn open_url(url: String) {
     });
 }
 
-/// Файл-метка «после перезапуска показать окно настроек»: новый экземпляр с правами стартует из
-/// задачи планировщика в трей, а человек нажал «Перезапустить» в окне — окно должно вернуться.
+/// Файл-метка «после перезапуска показать окно настроек».
 pub fn show_flag(paths: &crate::config::Paths) -> PathBuf {
     paths.data_dir.join("show-settings.flag")
 }
@@ -219,8 +228,13 @@ impl Controller {
                 *self.shown_view.borrow_mut() = None;
                 self.refresh_codex_login();
                 self.refresh_hotkey_warnings();
-                if self.prefs.catalog.is_none() && !self.prefs.catalog_line.is_busy() {
+                if self.cfg.recognition_mode.uses_online() && self.prefs.catalog.is_none() && !self.prefs.catalog_line.is_busy() {
                     self.ask_models();
+                }
+                if self.cfg.recognition_mode.uses_local() {
+                    self.local.send(LocalCmd::Probe { discover_devices: true });
+                } else {
+                    self.local.send(LocalCmd::Probe { discover_devices: false });
                 }
                 let tx = self.ui_tx.clone();
                 spawn_worker(tx, "mics", || Worker::Devices(list_devices()));
@@ -237,12 +251,72 @@ impl Controller {
                 self.prefs.open = false;
                 self.stop_capture();
             }
+            Cmd::RecognitionMode(mode) => {
+                self.select_recognition_mode(mode);
+                if mode.uses_online() {
+                    self.refresh_codex_login();
+                    if self.prefs.catalog.is_none() && !self.prefs.catalog_line.is_busy() {
+                        self.ask_models();
+                    }
+                }
+            }
             Cmd::Engine(e) => {
                 self.select_engine(e);
                 if e == Engine::Codex {
                     self.refresh_codex_login();
                 }
             }
+            Cmd::LocalInstall => {
+                self.prefs.local_check_line = Line::default();
+                let proxy = self.install_proxy();
+                info!("установка локального движка и GigaAM-Dev Q8_0");
+                self.local.send(LocalCmd::Install { sources: InstallSources::default(), proxy });
+            }
+            Cmd::LocalInstallCancel => {
+                info!("отмена загрузки локальных компонентов");
+                self.local.send(LocalCmd::CancelInstall);
+            }
+            Cmd::LocalLoad => self.local_manual_load(),
+            Cmd::LocalUnload => self.local_manual_unload(),
+            Cmd::LocalCheck => {
+                if self.prefs.local_check_line.is_busy() {
+                    return;
+                }
+                self.prefs.local_check_line = Line::busy("Проверяю модель и видеокарту…");
+                self.local.send(LocalCmd::Check {
+                    device: self.cfg.local.device.clone(),
+                    wav: None,
+                    keep_loaded: self.cfg.local.keep_loaded && self.cfg.recognition_mode.uses_local(),
+                });
+            }
+            Cmd::LocalDevice(i) => {
+                let id = if i == 0 {
+                    None
+                } else {
+                    self.local_snap.devices.get(i - 1).map(|d| d.id.clone())
+                };
+                if i == 0 || id.is_some() {
+                    self.prefs.local_check_line = Line::default();
+                    info!("видеокарта Vulkan: {}", id.as_deref().unwrap_or("авто"));
+                    self.set(|c| c.local.device = id);
+                }
+            }
+            Cmd::LocalKeepLoaded(on) => {
+                self.local_manual_unloaded = false;
+                self.set(|c| c.local.keep_loaded = on);
+            }
+            Cmd::LocalIdleUnload(mins) => {
+                self.set(|c| c.local.idle_unload_minutes = mins);
+            }
+            Cmd::OnlineHotkeyClear => {
+                self.stop_capture();
+                self.prefs.hotkey_warn[row_index(HotkeyId::OnlineDictate)].clear();
+                info!("клавиша разового онлайна убрана");
+                self.set(|c| c.hotkeys.online_dictate = None);
+            }
+            Cmd::RetryPendingLocal(pid) => self.retry_pending(Some(pid), ActiveBackend::Local, true),
+            Cmd::RetryPendingOnline(pid) => self.retry_pending(Some(pid), ActiveBackend::Online(self.cfg.engine), true),
+            Cmd::DiscardPending(pid) => self.discard_pending(Some(pid)),
             Cmd::KeySave(k) => self.key_save(k),
             Cmd::KeyCheck => match secrets::read(secrets::OPENROUTER_KEY) {
                 Some(key) => {
@@ -358,6 +432,27 @@ impl Controller {
             Cmd::TogglePause => self.toggle_pause(),
             Cmd::Exit => {}
         }
+        self.publish();
+    }
+
+    pub(super) fn on_local_checked(&mut self, r: Result<LocalCheckReport, String>) {
+        let line = match r {
+            Ok(rep) => {
+                info!(
+                    "проверка GigaAM-Dev: {} (загрузка {} мс, прогон {} мс, vram {:?} МиБ)",
+                    rep.device, rep.load_ms, rep.run_ms, rep.vram_used_mb
+                );
+                Line::ok(format!("Модель работает · {}", sec(rep.run_ms)))
+            }
+            Err(e) => {
+                info!("проверка GigaAM-Dev: ошибка: {e}");
+                Line::err(e)
+            }
+        };
+        if !self.prefs.open {
+            self.ui.notify(line.text.clone());
+        }
+        self.prefs.local_check_line = line;
         self.publish();
     }
 
@@ -645,7 +740,7 @@ impl Controller {
         hook::set_capturing(true);
         self.prefs.capture = Some((id, Instant::now()));
         self.prefs.hotkey_warn[row_index(id)].clear();
-        info!("захват сочетания: {}", hotkey_title(id, self.cfg.hotkeys.mode).0);
+        info!("захват сочетания: {}", hotkey_title(id, self.cfg.hotkeys.mode, self.cfg.recognition_mode).0);
     }
 
     fn stop_capture(&mut self) {
@@ -671,22 +766,27 @@ impl Controller {
             self.publish();
             return;
         }
-        let others = HOTKEY_ROWS.iter().filter(|r| **r != id).find(|r| self.binding(**r) == b);
+        let others = HOTKEY_ROWS.iter().filter(|r| **r != id).find(|r| self.binding(**r) == Some(b));
         if let Some(other) = others {
-            self.prefs.hotkey_warn[row] = format!("{} уже на «{}» → выбери другое", b.label(), hotkey_title(*other, self.cfg.hotkeys.mode).0);
+            self.prefs.hotkey_warn[row] = format!(
+                "{} уже на «{}» → выбери другое",
+                b.label(),
+                hotkey_title(*other, self.cfg.hotkeys.mode, self.cfg.recognition_mode).0
+            );
             self.publish();
             return;
         }
         let s = b.to_config();
         let r = self.change(|c| match id {
             HotkeyId::Dictate => c.hotkeys.dictate = s,
+            HotkeyId::OnlineDictate => c.hotkeys.online_dictate = Some(s),
             HotkeyId::Pause => c.hotkeys.pause = s,
             HotkeyId::PasteLast => c.hotkeys.paste_last = s,
             HotkeyId::Cancel => c.hotkeys.cancel = s,
         });
         match r {
             Ok(()) => {
-                info!("сочетание «{}»: {}", hotkey_title(id, self.cfg.hotkeys.mode).0, b.label());
+                info!("сочетание «{}»: {}", hotkey_title(id, self.cfg.hotkeys.mode, self.cfg.recognition_mode).0, b.label());
                 self.prefs.hotkey_warn[row] = warn_for(id, b);
             }
             Err(e) => self.prefs.hotkey_warn[row] = e,
@@ -696,7 +796,10 @@ impl Controller {
 
     fn refresh_hotkey_warnings(&mut self) {
         for (i, id) in HOTKEY_ROWS.iter().enumerate() {
-            self.prefs.hotkey_warn[i] = warn_for(*id, self.binding(*id));
+            self.prefs.hotkey_warn[i] = match self.binding(*id) {
+                Some(b) => warn_for(*id, b),
+                None => String::new(),
+            };
         }
     }
 
@@ -724,7 +827,6 @@ impl Controller {
     }
 
     fn restart_elevated(&mut self) {
-        // новый экземпляр стартует из задачи в трей; метка просит его открыть окно настроек
         if let Err(e) = std::fs::create_dir_all(&self.paths.data_dir).and_then(|_| std::fs::write(show_flag(&self.paths), b"1")) {
             warn!("метка показа окна не записана: {e}");
         }
@@ -753,6 +855,82 @@ impl Controller {
         v
     }
 
+    fn local_device_options(&self) -> (Vec<String>, usize) {
+        if self.local_snap.devices.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let best = self.local_snap.devices.first().map(|d| d.description.as_str()).unwrap_or("");
+        let mut v = vec![format!("Авто ({best})")];
+        for d in &self.local_snap.devices {
+            v.push(d.display_label());
+        }
+        let idx = match &self.cfg.local.device {
+            None => 0,
+            Some(want) => self
+                .local_snap
+                .devices
+                .iter()
+                .position(|d| {
+                    d.id.eq_ignore_ascii_case(want)
+                        || d.id.split('@').next().is_some_and(|u| u.eq_ignore_ascii_case(want))
+                        || d.description.eq_ignore_ascii_case(want)
+                })
+                .map(|i| i + 1)
+                .unwrap_or(0),
+        };
+        (v, idx)
+    }
+
+    fn local_status_line(&self) -> Line {
+        if let InstallState::Error(e) = &self.local_snap.install {
+            return Line::err(e.clone());
+        }
+        if self.local_snap.installing() {
+            return Line::busy("Идёт скачивание…");
+        }
+        if !self.local_snap.installed() {
+            if let RuntimeState::Error(e) = &self.local_snap.runtime {
+                return Line::err(e.clone());
+            }
+            return Line::busy("Не установлена · скачать около 273 МБ");
+        }
+        if self.local_snap.restart_needed {
+            return Line::busy("Движок обновлён → перезапусти Verba");
+        }
+        if let Some(err) = &self.local_snap.load_error {
+            return Line::err(err.clone());
+        }
+        if self.local_snap.devices.is_empty() {
+            return Line::err("Видеокарта с поддержкой Vulkan не найдена — работа на CPU отключена");
+        }
+        if let Some(want) = &self.cfg.local.device {
+            if crate::local::service::pick_device(&self.local_snap.devices, Some(want)).is_err() {
+                return Line::err(format!("Выбранная видеокарта ({want}) не найдена → выбери другую"));
+            }
+        }
+        match &self.local_snap.runtime {
+            RuntimeState::NotInstalled => Line::busy("Не установлена · скачать около 273 МБ"),
+            RuntimeState::Unloaded => Line::ok("Установлена, выгружена из памяти"),
+            RuntimeState::Loading { .. } => Line::busy("Загружаю в видеопамять…"),
+            RuntimeState::Loaded { vram_used_mb, .. } => match vram_used_mb {
+                Some(m) => Line::ok(format!("Загружена · {m} МиБ видеопамяти")),
+                None => Line::ok("Загружена"),
+            },
+            RuntimeState::Error(e) => Line::err(e.clone()),
+        }
+    }
+
+    fn mode_summary_lines(&self) -> (String, String) {
+        let online_name = self.cfg.engine.label();
+        let summary = match self.cfg.recognition_mode {
+            RecognitionMode::Local => "GigaAM-Dev · Звук остаётся на компьютере".into(),
+            RecognitionMode::Online => format!("{online_name} · Звук отправляется в облако"),
+            RecognitionMode::Hybrid => String::new(),
+        };
+        let hybrid_online_dest = format!("Один раз через {online_name}");
+        (summary, hybrid_online_dest)
+    }
+
     pub(super) fn settings_view(&self) -> ViewData {
         let p = &self.prefs;
         let names: std::collections::HashMap<&str, &str> =
@@ -779,13 +957,15 @@ impl Controller {
             .iter()
             .enumerate()
             .map(|(i, id)| {
-                let (title, hint) = hotkey_title(*id, self.cfg.hotkeys.mode);
+                let (title, hint) = hotkey_title(*id, self.cfg.hotkeys.mode, self.cfg.recognition_mode);
+                let bound = self.binding(*id);
                 HotkeyItem {
                     title: title.into(),
                     hint: hint.into(),
-                    label: self.binding(*id).label(),
+                    label: bound.map(|b| b.label()).unwrap_or_else(|| "Не задана".into()),
                     capturing: p.capture.is_some_and(|(c, _)| c == *id),
                     warn: p.hotkey_warn[i].clone(),
+                    clearable: *id == HotkeyId::OnlineDictate && bound.is_some(),
                 }
             })
             .collect();
@@ -803,9 +983,93 @@ impl Controller {
                 proxy_words(kind, &c.host, c.port, c.user.is_some())
             })
             .unwrap_or_default();
+
+        let (mode_summary, hybrid_online_dest) = self.mode_summary_lines();
+        let (local_devices, local_device) = self.local_device_options();
+
+        let (local_install_percent, local_install_detail) = match &self.local_snap.install {
+            InstallState::Working { stage, step, steps, percent, downloaded, total } => {
+                let prefix = if *steps > 1 { format!("{step} из {steps} · ") } else { String::new() };
+                let detail = if *total > 0 {
+                    format!("{prefix}{} · {} / {} МБ ({percent} %)", stage.label(), mb(*downloaded), mb(*total))
+                } else {
+                    format!("{prefix}{}…", stage.label())
+                };
+                (*percent, detail)
+            }
+            _ => (0, String::new()),
+        };
+
+        let local_idle_unload_idx = IDLE_UNLOAD_MINUTES
+            .iter()
+            .position(|&m| m == self.cfg.local.idle_unload_minutes)
+            .unwrap_or(0);
+
+        let online_hotkey_row = row_index(HotkeyId::OnlineDictate);
+        let online_hotkey_label = self
+            .bindings
+            .online_dictate
+            .map(|b| b.label())
+            .unwrap_or_else(|| "Не задана".into());
+
+        let (pending_visible, pending_id, pending_title, pending_hint) = match &self.pending {
+            Some(pend) => {
+                let title = "Запись не распознана".to_string();
+                let suffix = match pend.origin {
+                    AudioOrigin::Local | AudioOrigin::Unknown => "Запись осталась на компьютере",
+                    AudioOrigin::Online => "Запись сохранена",
+                };
+                let hint = if pend.error.is_empty() {
+                    suffix.to_string()
+                } else {
+                    format!("{} · {suffix}", pend.error)
+                };
+                (true, pend.id, title, hint)
+            }
+            None => (false, 0, String::new(), String::new()),
+        };
+        let busy_now = self.recording.is_some() || self.is_busy_recognizing();
+        let local_can_load = self.local_can_load();
+        let config_broken_warn = if self.cloud_locked_by_broken_config {
+            "Файл config.json повреждён — облачная диктовка отключена, выбери режим заново".into()
+        } else {
+            String::new()
+        };
+
         ViewData {
             paused: self.paused,
             dictate_label: self.bindings.dictate.label(),
+            recognition_mode: self.cfg.recognition_mode,
+            mode_summary,
+            hybrid_online_dest,
+            config_broken_warn,
+            pending_visible,
+            pending_id,
+            pending_title,
+            pending_hint,
+            pending_can_local: !busy_now && local_can_load,
+            pending_can_online: !busy_now && !self.cloud_locked_by_broken_config,
+            pending_online_label: format!("Через {}", self.cfg.engine.label()),
+            local_installed: self.local_snap.installed(),
+            local_loaded: self.local_snap.loaded(),
+            local_loading: self.local_snap.loading(),
+            local_checking: p.local_check_line.is_busy(),
+            local_can_load,
+            local_installing: self.local_snap.installing(),
+            local_install_percent,
+            local_install_detail,
+            local_install_can_retry: matches!(self.local_snap.install, InstallState::Error(_))
+                || (!self.local_snap.installed() && matches!(self.local_snap.runtime, RuntimeState::Error(_))),
+            local_status: self.local_status_line(),
+            local_check_line: p.local_check_line.clone(),
+            local_devices,
+            local_device,
+            local_keep_loaded: self.cfg.local.keep_loaded,
+            local_idle_unload_idx,
+            online_hotkey_label,
+            online_hotkey_set: self.bindings.online_dictate.is_some(),
+            online_hotkey_capturing: p.capture.is_some_and(|(c, _)| c == HotkeyId::OnlineDictate),
+            online_hotkey_warn: p.hotkey_warn[online_hotkey_row].clone(),
             codex: self.cfg.engine == Engine::Codex,
             key_mask: p.key_mask.clone().unwrap_or_default(),
             key_line: p.key_line.clone(),
@@ -883,7 +1147,10 @@ mod tests {
 
     #[test]
     fn same_exe_ignores_case_quotes_and_slashes() {
-        assert!(same_file(std::path::Path::new("\"C:/Users/X/Desktop/Verba.exe\""), std::path::Path::new("c:\\users\\x\\desktop\\verba.exe")));
+        assert!(same_file(
+            std::path::Path::new("\"C:/Users/X/Desktop/Verba.exe\""),
+            std::path::Path::new("c:\\users\\x\\desktop\\verba.exe")
+        ));
         assert!(!same_file(std::path::Path::new("C:\\a\\verba.exe"), std::path::Path::new("C:\\b\\verba.exe")));
     }
 }
