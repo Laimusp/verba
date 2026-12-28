@@ -295,6 +295,39 @@ impl Drop for Com {
     }
 }
 
+/// Run the local recognizer as the normal desktop user. The scheduled task
+/// need not have an accessible linked primary token (Microsoft ExecInExplorer).
+pub(crate) fn start_recognizer(exe: &Path, dir: &Path) -> std::io::Result<()> {
+    use windows::Win32::System::Com::{IServiceProvider, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser, ShellWindows,
+        SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    };
+    let _com = Com::enter().map_err(std::io::Error::other)?;
+    let launch = || -> windows::core::Result<()> {
+        unsafe {
+            let shells: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let empty = VARIANT::default();
+            let desktop = shells.FindWindowSW(&VARIANT::from(0i32), &empty, SWC_DESKTOP, &mut 0, SWFO_NEEDDISPATCH)?;
+            let provider: IServiceProvider = desktop.cast()?;
+            let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser)?;
+            let background: windows::Win32::System::Com::IDispatch =
+                browser.QueryActiveShellView()?.GetItemObject(SVGIO_BACKGROUND)?;
+            let folder: IShellFolderViewDual = background.cast()?;
+            let shell: IShellDispatch2 = folder.Application()?.cast()?;
+            let args = format!("serve \"{}\"", dir.display());
+            shell.ShellExecute(
+                &BSTR::from(exe.to_string_lossy().as_ref()),
+                &VARIANT::from(args.as_str()),
+                &VARIANT::from(dir.to_string_lossy().as_ref()),
+                &VARIANT::from("open"),
+                &VARIANT::from(SW_HIDE.0),
+            )
+        }
+    };
+    launch().map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+}
+
 // ---------- schtasks: создание и удаление ----------
 
 #[derive(Clone, Copy)]

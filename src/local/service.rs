@@ -270,6 +270,7 @@ impl WorkerState {
                 Ok(())
             })();
             if let Err(e) = result {
+                crate::warn!("локальное распознавание: {e}");
                 self.snap.load_error = Some(e.clone());
                 self.snap.runtime = RuntimeState::Error(e);
             }

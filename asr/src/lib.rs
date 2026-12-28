@@ -61,6 +61,16 @@ pub fn lock(dir: &Path, name: &str) -> io::Result<fs::File> {
 }
 
 pub async fn connect(exe: &Path, dir: &Path) -> io::Result<NamedPipeClient> {
+    connect_with(exe, dir, win::start).await
+}
+
+/// The tray can delegate startup to the interactive shell under the same
+/// startup lock. It must still authenticate the server before sending audio.
+pub async fn connect_with(
+    exe: &Path,
+    dir: &Path,
+    start: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<NamedPipeClient> {
     fs::create_dir_all(dir)?;
     let pipe = channel(dir)?;
     let mut guard = None;
@@ -73,7 +83,7 @@ pub async fn connect(exe: &Path, dir: &Path) -> io::Result<NamedPipeClient> {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if guard.is_some() && !launched {
-                    win::start(exe, dir)?;
+                    start(exe, dir)?;
                     launched = true;
                 } else if guard.is_none() {
                     guard = lock(dir, "startup.lock").ok();

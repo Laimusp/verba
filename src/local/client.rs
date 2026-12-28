@@ -112,7 +112,14 @@ impl Client {
                 self.runtime
                     .block_on(async {
                         timeout(Duration::from_secs(20), async {
-                            let mut pipe = qed_asr::connect(&exe, dir).await?;
+                            let connection = if crate::autostart::is_elevated() {
+                                qed_asr::connect_with(&exe, dir, crate::autostart::start_recognizer).await
+                            } else {
+                                qed_asr::connect(&exe, dir).await
+                            };
+                            let mut pipe = connection.inspect_err(|e| {
+                                crate::warn!("локальный канал: {:?}, код {:?}", e.kind(), e.raw_os_error())
+                            })?;
                             write_json(&mut pipe, &json!({"id":"hello","op":"hello","client":"verba","protocol":1}))
                                 .await?;
                             let reply = read_json(&mut pipe).await?;
@@ -220,4 +227,21 @@ pub fn install_giga(
         return Err(InstallError::Cancelled);
     }
     result.map(|_| false).map_err(InstallError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a desktop Windows session and the pinned component"]
+    fn launch_through_explorer() {
+        let root = qed_asr::home().unwrap();
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("asr-test-"));
+        let exe = install(&root).unwrap();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut pipe = qed_asr::connect_with(&exe, &root, crate::autostart::start_recognizer).await.unwrap();
+            write_json(&mut pipe, &json!({"id":"1","op":"hello","protocol":1,"client":"verba"})).await.unwrap();
+            assert_eq!(read_json(&mut pipe).await.unwrap()["version"], VERSION);
+        })
+    }
 }
